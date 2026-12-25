@@ -124,6 +124,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Always prefix disc number (101., 102., ...) even for single-disc albums.",
     )
     naming_group.add_argument(
+        "--no-quality-suffix",
+        action="store_true",
+        help="Do not append format/quality badges ([16Bit-44.1kHz], [ALAC], [320K], [DSD64], etc.) to album folders.",
+    )
+    naming_group.add_argument(
         "--sanitize-style",
         choices=("fullwidth", "underscore"),
         default=None,
@@ -241,8 +246,8 @@ def _print_report(report: OrganizeReport, verbose: bool) -> None:
                 continue
             arrow = f" -> {t.destination}" if t.destination and t.destination != t.source else ""
             meta_badges = (
-                f"level={t.action_level}, tag_src={t.tag_source}, "
-                f"jp_artist={t.jp_artist_status}, rg={t.replaygain_status}"
+                f"level={t.action_level}, codec={t.codec}, badge={t.quality_suffix or 'none'}, "
+                f"tag_src={t.tag_source}, jp_artist={t.jp_artist_status}, rg={t.replaygain_status}"
             )
             print(f"  [{t.action_level.upper():15s}] {t.source}{arrow}")
             print(f"      STATUS: {t.status} ({t.message}) | {meta_badges}")
@@ -271,6 +276,7 @@ def _print_report(report: OrganizeReport, verbose: bool) -> None:
     c = report.summary_counts()
     rg_applied = sum(1 for r in report.replaygain if r.status in ("applied", "would_apply"))
     rg_skipped = sum(1 for r in report.replaygain if r.status == "skipped")
+    rg_unsupported = sum(1 for r in report.replaygain if r.status == "unsupported")
 
     print("-" * 68)
     print(
@@ -294,7 +300,7 @@ def _print_report(report: OrganizeReport, verbose: bool) -> None:
     )
     print(
         f"  ReplayGain      : albums={c['albums_replaygain']}, "
-        f"applied={rg_applied}, skipped={rg_skipped}"
+        f"applied={rg_applied}, skipped={rg_skipped}, unsupported={rg_unsupported}"
     )
     if c["ignored_dirs"]:
         print(f"  Ignored NAS dirs: {c['ignored_dirs']}")
@@ -353,6 +359,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.always_disc_prefix:
         cfg.naming.always_disc_prefix = True
+    if args.no_quality_suffix:
+        cfg.naming.append_quality_suffix = False
     if args.sanitize_style is not None:
         cfg.naming.sanitize_style = args.sanitize_style
     if args.allow_unknown:

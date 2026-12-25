@@ -8,12 +8,19 @@
 - `#recycle`, `@eaDir`, `#snapshot`, `@tmp`, `@SynoResource`, `.Trash-*` 폴더를 스캔 및 빈 폴더 정리 대상에서 **자동 제외**합니다.
 - 제외된 폴더 목록은 로그와 JSON 리포트(`ignored_dirs`)에 모두 기록됩니다.
 
-### 2. 폴더 및 파일명 포맷 통일
-- **싱글 디스크**: `Artist / [YYYY.mm.dd] Album / 01. Title.flac`
-- **멀티 디스크**: `Artist / [YYYY.mm.dd] Album / 101. Title.flac`, `201. Title.flac`
+### 2. 폴더 및 파일명 포맷 통일 (멀티 포맷 지원 & 음질/코덱 자동 표기)
+- **싱글 디스크**: `Artist / [YYYY.mm.dd] Album [음질/코덱] / 01. Title.<ext>`
+- **멀티 디스크**: `Artist / [YYYY.mm.dd] Album [음질/코덱] / 101. Title.<ext>`, `201. Title.<ext>`
   - 앨범 내 `DISCTOTAL > 1`, `DISCNUMBER >= 2`, 또는 2개 이상 디스크가 감지되면 자동 적용 (`CD1/`, `CD2/` 자동 통합).
+- **포맷별 앨범 폴더 끝 자동 표기** (`--no-quality-suffix`로 비활성화 가능):
+  - **FLAC** (`.flac`): `[16Bit-44.1kHz]`, `[24Bit-96kHz]`, `[24Bit-192kHz]`
+  - **ALAC** (`.m4a` ALAC): `[16Bit-44.1kHz] [ALAC]`, `[24Bit-96kHz] [ALAC]`
+  - **MP3** (`.mp3`): `[320K]`, `[192K]` (비트레이트만 표기)
+  - **AAC** (`.m4a` AAC, `.aac`): `[256K] [AAC]`, `[320K] [AAC]`
+  - **OGG** (`.ogg`, `.oga`): `[320K] [OGG]`, `[192K] [OGG]`
+  - **DSD** (`.dsf`, `.dff`, SACD `.iso`): `[DSD64]`, `[DSD128]`, `[DSD256]` (일반 데이터 `.iso`는 `SACDMTOC` 시그니처 검사로 자동 제외)
 - **날짜 부분 표기**: `YYYY-MM-DD` → `[YYYY.MM.DD] Album`, `YYYY-MM` → `[YYYY.MM] Album`, `YYYY` → `[YYYY] Album`, 없음 → `Album`.
-- **동반 파일(Sidecar)**: `.lrc`/`.srt`/`.vtt` 가사는 바뀐 FLAC 이름에 맞춰 리네임, 커버 이미지/`.cue`/`.log`는 앨범 폴더로 동반 복사·이동.
+- **동반 파일(Sidecar)**: `.lrc`/`.srt`/`.vtt` 가사는 바뀐 파일명에 맞춰 리네임, 커버 이미지/`.cue`/`.log`는 앨범 폴더로 동반 복사·이동.
 
 ### 3. 누락 태그 온라인 자동 보완 (MusicBrainz / Discogs) & 일본어·일본 아티스트 규칙
 - 핵심 태그(`ARTIST`/`ALBUMARTIST`, `ALBUM`, `TITLE`, `TRACKNUMBER`)가 없는 파일은 **폴더명과 파일명에서 힌트를 추출**해 **MusicBrainz → Discogs** 순서로 자동 조회합니다.

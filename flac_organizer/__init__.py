@@ -1,3 +1,3 @@
-"""FLAC library organizer: tag normalization, online lookup, consistent naming, and ReplayGain."""
+"""Multi-format offline audio library organizer: tag normalization, online lookup, quality-badged naming, and ReplayGain."""
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"

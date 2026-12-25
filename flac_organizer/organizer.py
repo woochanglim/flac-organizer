@@ -1,4 +1,4 @@
-"""Core FLAC library organizer: scan, lookup, normalize tags, organize paths, sidecars, and ReplayGain."""
+"""Core multi-format audio library organizer: scan, lookup, normalize tags, organize paths, sidecars, and ReplayGain."""
 
 from __future__ import annotations
 
@@ -7,11 +7,18 @@ from dataclasses import dataclass, field
 import logging
 import os
 from pathlib import Path
+import re
 import shutil
 import uuid
 
-from mutagen.flac import FLAC
-
+from .audio import (
+    SUPPORTED_AUDIO_EXTS,
+    AudioSpec,
+    format_album_quality_suffix,
+    is_sacd_iso,
+    read_audio_info_and_tags,
+    write_audio_tags,
+)
 from .config import OrganizerConfig
 from .lookup import MetadataLookupClient, TrackHints, TrackLookupResult, extract_hints_from_path
 from .naming import (
@@ -25,6 +32,8 @@ from .tags import ParsedDate, TagDiff, clean_string, extract_first, normalize_ta
 
 
 logger = logging.getLogger("flac_organizer")
+
+_DISC_SUBDIR_RE = re.compile(r"^(?:cd|disc|disk)\s*0*\d+\b", re.IGNORECASE)
 
 TRACK_SIDECAR_EXTS = frozenset({".lrc", ".srt", ".vtt"})
 ALBUM_SIDECAR_EXTS = frozenset(
@@ -48,7 +57,7 @@ ALBUM_SIDECAR_EXTS = frozenset(
 
 @dataclass
 class TrackPlan:
-    """Planned organization operation and stage-level reflection status for a single FLAC track."""
+    """Planned organization operation and stage-level reflection status for a single audio file."""
 
     source: Path
     destination: Path | None
@@ -56,6 +65,10 @@ class TrackPlan:
     normalized_tags: dict[str, list[str]]
     tag_diffs: list[TagDiff]
     is_multi_disc: bool = False
+    codec: str = "flac"
+    quality_suffix: str = ""
+    is_tag_writable: bool = True
+    is_disc_image: bool = False
     status: str = "planned"  # planned | done | unchanged | skipped | error
     message: str = ""
     # Reflection-level tracking for detailed logs & JSON report
@@ -64,7 +77,7 @@ class TrackPlan:
     jp_artist_status: str = "not_applicable"  # applied | already_compliant | not_applicable | unresolved
     jp_artist_detail: str = ""
     action_level: str = "pending"  # full | tag_and_path_only | replaygain_only | unchanged | skipped | error
-    replaygain_status: str = "pending"  # applied | skipped | would_apply | disabled | error | pending
+    replaygain_status: str = "pending"  # applied | skipped | would_apply | unsupported | disabled | error | pending
 
 
 @dataclass
@@ -140,7 +153,10 @@ class OrganizeReport:
                 {
                     "source": str(t.source),
                     "destination": str(t.destination) if t.destination else None,
+                    "codec": t.codec,
+                    "quality_suffix": t.quality_suffix,
                     "is_multi_disc": t.is_multi_disc,
+                    "is_disc_image": t.is_disc_image,
                     "status": t.status,
                     "action_level": t.action_level,
                     "tag_source": t.tag_source,
@@ -185,9 +201,11 @@ class OrganizeReport:
 @dataclass
 class _ScannedTrack:
     source: Path
+    spec: AudioSpec
     original_raw_tags: dict[str, list[str]]
     working_tags: dict[str, list[str]]
     album_key: tuple[Path, str]
+    release_key: tuple[Path, str]
     tag_source: str = "existing"
     lookup_detail: str = ""
     jp_artist_status: str = "not_applicable"
@@ -197,15 +215,17 @@ class _ScannedTrack:
 @dataclass
 class _PreparedTrack:
     source: Path
+    spec: AudioSpec
+    quality_suffix: str
     normalized_tags: dict[str, list[str]]
     tag_diffs: list[TagDiff]
     artist: str
     album: str
     date: ParsedDate | None
-    track_num: int
+    track_num: int | None
     disc_num: int | None
     disc_total: int | None
-    title: str
+    title: str | None
     artist_dir: str
     album_dir_name: str
     tag_source: str
@@ -221,11 +241,19 @@ def _is_ignored_dir(dirname: str, ignore_dirs: list[str]) -> bool:
     return any(low == pat.lower() for pat in ignore_dirs)
 
 
-def _discover_flac_files(
+def _release_root_dir(src: Path, input_dir: Path) -> Path:
+    """Return logical album root folder (collapsing CD1/Disc 2 subfolders into parent)."""
+    parent = src.parent
+    if parent != input_dir and _DISC_SUBDIR_RE.match(parent.name.strip()):
+        return parent.parent
+    return parent
+
+
+def _discover_audio_files(
     input_dir: Path,
     ignore_dirs: list[str],
 ) -> tuple[list[Path], list[Path]]:
-    """Walk input_dir for .flac files while excluding Synology/NAS system folders."""
+    """Walk input_dir for supported audio files while excluding Synology/NAS system folders."""
     found: list[Path] = []
     ignored: list[Path] = []
     for root, dirs, files in os.walk(input_dir):
@@ -239,26 +267,15 @@ def _discover_flac_files(
                 kept.append(d)
         dirs[:] = kept
         for name in sorted(files):
-            if name.lower().endswith(".flac"):
-                found.append(Path(root) / name)
+            ext = Path(name).suffix.lower()
+            if ext not in SUPPORTED_AUDIO_EXTS:
+                continue
+            full_path = Path(root) / name
+            if ext == ".iso" and not is_sacd_iso(full_path):
+                logger.info("[IGNORE] Skipped non-SACD ISO file: %s", full_path)
+                continue
+            found.append(full_path)
     return found, ignored
-
-
-def _read_raw_tags(path: Path) -> dict[str, list[str]]:
-    audio = FLAC(path)
-    if audio.tags is None:
-        return {}
-    return {k: list(v) for k, v in audio.tags.items()}
-
-
-def _write_tags(path: Path, tags: dict[str, list[str]]) -> None:
-    audio = FLAC(path)
-    if audio.tags is None:
-        audio.add_tags()
-    audio.tags.clear()
-    for key in sorted(tags.keys()):
-        audio.tags[key] = list(tags[key])
-    audio.save()
 
 
 def _compute_tag_diffs(
@@ -305,7 +322,11 @@ def _safe_copy(src: Path, dst: Path) -> None:
     shutil.copy2(str(src), str(dst))
 
 
-def _missing_core_tags(tags: dict[str, list[str]], cfg: OrganizerConfig) -> list[str]:
+def _missing_core_tags(
+    tags: dict[str, list[str]],
+    cfg: OrganizerConfig,
+    is_disc_image: bool = False,
+) -> list[str]:
     upper = {k.upper(): v for k, v in tags.items()}
     artist, album, _, track_num, _, _, title = extract_naming_fields(upper, cfg.naming)
     missing: list[str] = []
@@ -313,10 +334,11 @@ def _missing_core_tags(tags: dict[str, list[str]], cfg: OrganizerConfig) -> list
         missing.append("ARTIST/ALBUMARTIST")
     if not album:
         missing.append("ALBUM")
-    if not title:
-        missing.append("TITLE")
-    if track_num is None:
-        missing.append("TRACKNUMBER")
+    if not is_disc_image:
+        if not title:
+            missing.append("TITLE")
+        if track_num is None:
+            missing.append("TRACKNUMBER")
     return missing
 
 
@@ -335,7 +357,6 @@ def _merge_lookup_tags(
         uk = k.upper()
         cleaned = [v for v in vals if str(v).strip()]
         if cleaned:
-            # Fill missing tags or apply resolved Japanese/official release metadata
             if uk not in merged or uk in (
                 "TITLE",
                 "ALBUM",
@@ -411,7 +432,7 @@ def organize_library(
     cfg: OrganizerConfig,
     lookup_client: MetadataLookupClient | None = None,
 ) -> OrganizeReport:
-    """Scan, resolve missing tags online, normalize tags, organize paths, sidecars, and apply ReplayGain."""
+    """Scan, resolve missing tags online, normalize tags, organize paths with quality badges, sidecars, and ReplayGain."""
     cfg.validate()
     input_dir = input_dir.resolve()
     output_dir = output_dir.resolve()
@@ -435,25 +456,26 @@ def organize_library(
         client = lookup_client or MetadataLookupClient(cfg.lookup)
 
     logger.info(
-        "Starting flac-organizer: input=%s output=%s mode=%s dry_run=%s lookup=%s rg=%s",
+        "Starting flac-organizer: input=%s output=%s mode=%s dry_run=%s lookup=%s rg=%s quality_suffix=%s",
         input_dir,
         output_dir,
         cfg.mode,
         cfg.dry_run,
         ",".join(cfg.lookup.providers) if cfg.lookup.enabled else "disabled",
         rg_backend or "disabled",
+        cfg.naming.append_quality_suffix,
     )
 
-    # 1. Discover & read raw FLAC tags (excluding Synology #recycle, @eaDir, etc.)
-    flac_paths, ignored_dirs = _discover_flac_files(input_dir, cfg.ignore_dirs)
+    # 1. Discover & inspect all supported audio files (excluding Synology #recycle, @eaDir, etc.)
+    audio_paths, ignored_dirs = _discover_audio_files(input_dir, cfg.ignore_dirs)
     report.ignored_dirs.extend(ignored_dirs)
 
     scanned: list[_ScannedTrack] = []
-    for src in flac_paths:
+    for src in audio_paths:
         try:
-            raw_tags = _read_raw_tags(src)
+            spec, raw_tags = read_audio_info_and_tags(src)
         except Exception as exc:
-            msg = f"Failed to read FLAC metadata ({src}): {exc}"
+            msg = f"Failed to read audio metadata ({src}): {exc}"
             report.errors.append(msg)
             logger.error("[ERROR] %s", msg)
             report.tracks.append(
@@ -463,6 +485,7 @@ def organize_library(
                     album_dir=None,
                     normalized_tags={},
                     tag_diffs=[],
+                    codec=src.suffix.lower().lstrip("."),
                     status="error",
                     action_level="error",
                     replaygain_status="error",
@@ -470,26 +493,45 @@ def organize_library(
                 )
             )
             continue
+
         upper = {k.upper(): v for k, v in raw_tags.items()}
         album_raw = extract_first(upper, "ALBUM") or ""
         album_key = (src.parent, clean_string(album_raw, cfg.tags).lower())
+        release_key = (_release_root_dir(src, input_dir), spec.codec)
         scanned.append(
             _ScannedTrack(
                 source=src,
+                spec=spec,
                 original_raw_tags=raw_tags,
                 working_tags=dict(upper),
                 album_key=album_key,
+                release_key=release_key,
             )
         )
 
-    # 2. Online metadata lookup for tracks with missing core tags (grouped per source folder)
-    if client is not None:
-        incomplete_by_folder: dict[Path, list[_ScannedTrack]] = defaultdict(list)
-        for item in scanned:
-            if _missing_core_tags(item.working_tags, cfg):
-                incomplete_by_folder[item.source.parent].append(item)
+    # Compute album-level quality/codec suffix per logical release folder + codec
+    specs_by_release: dict[tuple[Path, str], list[AudioSpec]] = defaultdict(list)
+    for item in scanned:
+        specs_by_release[item.release_key].append(item.spec)
 
-        for folder, items in sorted(incomplete_by_folder.items()):
+    quality_suffix_by_release: dict[tuple[Path, str], str] = {
+        rkey: format_album_quality_suffix(specs) if cfg.naming.append_quality_suffix else ""
+        for rkey, specs in specs_by_release.items()
+    }
+
+    # 2. Online metadata lookup for files with missing core tags
+    if client is not None:
+        incomplete_tracks_by_folder: dict[Path, list[_ScannedTrack]] = defaultdict(list)
+        incomplete_disc_images: list[_ScannedTrack] = []
+
+        for item in scanned:
+            if _missing_core_tags(item.working_tags, cfg, is_disc_image=item.spec.is_disc_image):
+                if item.spec.is_disc_image:
+                    incomplete_disc_images.append(item)
+                else:
+                    incomplete_tracks_by_folder[item.source.parent].append(item)
+
+        for folder, items in sorted(incomplete_tracks_by_folder.items()):
             hints_list: list[TrackHints] = [
                 extract_hints_from_path(it.source, input_dir, it.working_tags) for it in items
             ]
@@ -520,28 +562,45 @@ def organize_library(
                 else:
                     it.tag_source = "not_found"
                     it.lookup_detail = res.detail if res else "no online match"
-                    logger.warning(
-                        "[LOOKUP MISS] %s -> %s",
-                        it.source,
-                        it.lookup_detail,
-                    )
+                    logger.warning("[LOOKUP MISS] %s -> %s", it.source, it.lookup_detail)
+
+        for it in incomplete_disc_images:
+            hint = extract_hints_from_path(it.source, input_dir, it.working_tags)
+            res = client.lookup_disc_image(hint)
+            if res.provider != "not_found" and res.tags:
+                it.working_tags = _merge_lookup_tags(it.original_raw_tags, res.tags)
+                it.tag_source = res.provider
+                it.lookup_detail = res.detail
+                it.jp_artist_status = res.jp_artist_status
+                it.jp_artist_detail = res.jp_artist_detail
+                album_raw = extract_first(it.working_tags, "ALBUM") or ""
+                it.album_key = (it.source.parent, clean_string(album_raw, cfg.tags).lower())
+                logger.info(
+                    "[LOOKUP OK] %s -> %s (%s) [jp_artist=%s]",
+                    it.source.name,
+                    res.provider,
+                    res.detail,
+                    res.jp_artist_status,
+                )
+            else:
+                it.tag_source = "not_found"
+                it.lookup_detail = res.detail
+                logger.warning("[LOOKUP MISS] %s -> %s", it.source, it.lookup_detail)
 
     # 3. Infer compilation/shared ALBUMARTIST per source folder + album
     inferred_aa = _infer_group_albumartists(scanned, cfg)
 
-    # 4. Apply Japanese artist rule (ALBUMARTIST=Kanji/JP, ARTIST=English) + normalize tags
+    # 4. Apply Japanese artist rule + normalize tags
     prepared_by_album: dict[tuple[str, str], list[_PreparedTrack]] = defaultdict(list)
     rg_only_tracks: list[TrackPlan] = []
 
     for item in scanned:
-        # Apply Japanese artist rule to tracks with existing tags as well
         if (
             client is not None
             and cfg.lookup.normalize_japanese_artist
             and item.tag_source == "existing"
-            and not _missing_core_tags(item.working_tags, cfg)
+            and not _missing_core_tags(item.working_tags, cfg, is_disc_image=item.spec.is_disc_image)
         ):
-            # Ensure working tags have inferred ALBUMARTIST if missing before JP rule check
             if cfg.tags.fill_missing_albumartist and "ALBUMARTIST" not in item.working_tags:
                 cand_aa = inferred_aa.get(item.album_key) or extract_first(item.working_tags, "ARTIST")
                 if cand_aa:
@@ -551,41 +610,35 @@ def organize_library(
             item.jp_artist_status = jp_st
             item.jp_artist_detail = jp_dt
             if jp_st in ("applied", "unresolved"):
-                logger.info(
-                    "[JP-ARTIST %s] %s -> %s",
-                    jp_st.upper(),
-                    item.source.name,
-                    jp_dt,
-                )
+                logger.info("[JP-ARTIST %s] %s -> %s", jp_st.upper(), item.source.name, jp_dt)
 
         norm_tags, _ = normalize_tags(
             item.working_tags,
             cfg.tags,
             inferred_albumartist=inferred_aa.get(item.album_key),
         )
-        diffs = _compute_tag_diffs(item.original_raw_tags, norm_tags)
+        diffs = (
+            _compute_tag_diffs(item.original_raw_tags, norm_tags)
+            if item.spec.is_tag_writable
+            else []
+        )
         artist, album, date, track_num, disc_num, disc_total, title = extract_naming_fields(
             norm_tags, cfg.naming
         )
+        q_suffix = quality_suffix_by_release.get(item.release_key, "")
 
-        missing: list[str] = []
-        if not artist:
-            missing.append("ARTIST/ALBUMARTIST")
-        if not album:
-            missing.append("ALBUM")
-        if not title:
-            missing.append("TITLE")
-        if track_num is None:
-            missing.append("TRACKNUMBER")
-
+        missing = _missing_core_tags(norm_tags, cfg, is_disc_image=item.spec.is_disc_image)
         if missing:
             reason = f"Missing required tag(s): {', '.join(missing)}"
             if item.tag_source == "existing":
                 item.tag_source = "not_found"
             detail_suffix = f" ({item.lookup_detail})" if item.lookup_detail else ""
 
-            if cfg.replaygain.enabled and cfg.replaygain.fallback_on_missing_tags:
-                # ReplayGain-only fallback: keep original tags & filename, apply ReplayGain only
+            if (
+                cfg.replaygain.enabled
+                and cfg.replaygain.fallback_on_missing_tags
+                and item.spec.replaygain_supported
+            ):
                 if cfg.mode == "copy" and input_dir != output_dir:
                     rel = item.source.relative_to(input_dir)
                     dst = (
@@ -598,9 +651,7 @@ def organize_library(
                     dst = item.source
                     rg_dir = item.source.parent
 
-                warn_msg = (
-                    f"ReplayGain-only fallback for {item.source}: {reason}{detail_suffix}"
-                )
+                warn_msg = f"ReplayGain-only fallback for {item.source}: {reason}{detail_suffix}"
                 report.warnings.append(warn_msg)
                 logger.warning("[RG-ONLY] %s", warn_msg)
                 rg_only_tracks.append(
@@ -610,6 +661,10 @@ def organize_library(
                         album_dir=rg_dir,
                         normalized_tags=item.original_raw_tags,
                         tag_diffs=[],
+                        codec=item.spec.codec,
+                        quality_suffix=q_suffix,
+                        is_tag_writable=item.spec.is_tag_writable,
+                        is_disc_image=item.spec.is_disc_image,
                         status="planned",
                         action_level="replaygain_only",
                         tag_source=item.tag_source,
@@ -619,6 +674,11 @@ def organize_library(
                     )
                 )
             else:
+                rg_st = (
+                    "disabled"
+                    if not cfg.replaygain.enabled
+                    else ("unsupported" if not item.spec.replaygain_supported else "skipped")
+                )
                 report.warnings.append(f"Skipped {item.source}: {reason}{detail_suffix}")
                 logger.warning("[SKIP] %s: %s%s", item.source, reason, detail_suffix)
                 report.tracks.append(
@@ -628,23 +688,30 @@ def organize_library(
                         album_dir=None,
                         normalized_tags=norm_tags,
                         tag_diffs=diffs,
+                        codec=item.spec.codec,
+                        quality_suffix=q_suffix,
+                        is_tag_writable=item.spec.is_tag_writable,
+                        is_disc_image=item.spec.is_disc_image,
                         status="skipped",
                         action_level="skipped",
                         tag_source=item.tag_source,
                         lookup_detail=item.lookup_detail,
                         jp_artist_status=item.jp_artist_status,
                         jp_artist_detail=item.jp_artist_detail,
-                        replaygain_status="disabled" if not cfg.replaygain.enabled else "skipped",
+                        replaygain_status=rg_st,
                         message=reason,
                     )
                 )
             continue
 
+        assert artist is not None and album is not None
         artist_dir = sanitize_component(artist, cfg.naming)
-        album_dir_name = format_album_folder(album, date, cfg.naming)
+        album_dir_name = format_album_folder(album, date, cfg.naming, quality_suffix=q_suffix)
         prepared_by_album[(artist_dir, album_dir_name)].append(
             _PreparedTrack(
                 source=item.source,
+                spec=item.spec,
+                quality_suffix=q_suffix,
                 normalized_tags=norm_tags,
                 tag_diffs=diffs,
                 artist=artist,
@@ -675,7 +742,8 @@ def organize_library(
             or has_disc_num_gt1
             or len(disc_nums) > 1
         )
-        max_track_num = max(t.track_num for t in items)
+        valid_track_nums = [t.track_num for t in items if t.track_num is not None]
+        max_track_num = max(valid_track_nums) if valid_track_nums else 99
         album_dir = output_dir / artist_dir / album_dir_name
 
         for t in items:
@@ -689,7 +757,9 @@ def organize_library(
                 is_multi_disc=is_multi_disc,
                 cfg=cfg.naming,
                 max_track_num=max_track_num,
-                ext=".flac",
+                ext=t.spec.ext,
+                quality_suffix=t.quality_suffix,
+                is_disc_image=t.spec.is_disc_image,
             )
             dst = output_dir / rel_path
             planned_tracks.append(
@@ -700,6 +770,10 @@ def organize_library(
                     normalized_tags=t.normalized_tags,
                     tag_diffs=t.tag_diffs,
                     is_multi_disc=is_multi_disc,
+                    codec=t.spec.codec,
+                    quality_suffix=t.quality_suffix,
+                    is_tag_writable=t.spec.is_tag_writable,
+                    is_disc_image=t.spec.is_disc_image,
                     tag_source=t.tag_source,
                     lookup_detail=t.lookup_detail,
                     jp_artist_status=t.jp_artist_status,
@@ -725,7 +799,7 @@ def organize_library(
                 p.replaygain_status = "error"
                 p.message = "destination collision with another source track"
 
-    # 7. Plan sidecars (track-matched .lrc/.srt/.vtt + album-level covers/cue/log)
+    # 7. Plan sidecars
     if cfg.include_sidecars:
         _plan_sidecars(planned_tracks, report)
 
@@ -750,7 +824,7 @@ def organize_library(
             continue
 
         needs_file_op = plan.source != plan.destination
-        needs_tag_write = bool(plan.tag_diffs)
+        needs_tag_write = bool(plan.tag_diffs) and plan.is_tag_writable
 
         if not needs_file_op and not needs_tag_write:
             plan.status = "unchanged"
@@ -778,7 +852,7 @@ def organize_library(
                 _safe_move(plan.source, plan.destination)
 
             if needs_tag_write:
-                _write_tags(plan.destination, plan.normalized_tags)
+                write_audio_tags(plan.destination, plan.normalized_tags)
 
             plan.status = "done"
             plan.action_level = "full" if cfg.replaygain.enabled else "tag_and_path_only"
@@ -797,7 +871,7 @@ def organize_library(
             report.errors.append(f"Failed processing {plan.source}: {exc}")
             logger.error("[ERROR] Failed processing %s: %s", plan.source, exc)
 
-    # 9. Execute ReplayGain-only fallback file handling (copy to _untagged in copy mode, or in-place in move mode)
+    # 9. Execute ReplayGain-only fallback file handling
     for plan in rg_only_tracks:
         report.tracks.append(plan)
         assert plan.destination is not None and plan.album_dir is not None
@@ -855,15 +929,17 @@ def organize_library(
             track_plans = [pl for _, pl in entries]
 
             if not cfg.dry_run and album_dir.is_dir():
-                album_flacs = sorted(
-                    p for p in album_dir.iterdir() if p.is_file() and p.suffix.lower() == ".flac"
+                album_audio = sorted(
+                    p
+                    for p in album_dir.iterdir()
+                    if p.is_file() and p.suffix.lower() in SUPPORTED_AUDIO_EXTS
                 )
             else:
-                album_flacs = sorted(track_paths)
+                album_audio = sorted(track_paths)
 
             rg_result = apply_album_replaygain(
                 album_dir=album_dir,
-                flac_files=album_flacs,
+                audio_files=album_audio,
                 cfg=cfg.replaygain,
                 backend=rg_backend,
                 dry_run=cfg.dry_run,
@@ -871,7 +947,7 @@ def organize_library(
             report.replaygain.append(rg_result)
             for pl in track_plans:
                 pl.replaygain_status = rg_result.status
-                if rg_result.status == "error" and pl.action_level == "full":
+                if rg_result.status in ("error", "unsupported") and pl.action_level == "full":
                     pl.action_level = "tag_and_path_only"
                 elif rg_result.status == "error" and pl.action_level == "replaygain_only":
                     pl.status = "error"
@@ -897,9 +973,11 @@ def organize_library(
     # Log per-track reflection summary
     for t in report.tracks:
         logger.info(
-            "[TRACK] level=%s status=%s tag_source=%s jp_artist=%s rg=%s | %s%s",
+            "[TRACK] level=%s status=%s codec=%s badge=%r tag_source=%s jp_artist=%s rg=%s | %s%s",
             t.action_level,
             t.status,
+            t.codec,
+            t.quality_suffix,
             t.tag_source,
             t.jp_artist_status,
             t.replaygain_status,
@@ -913,11 +991,12 @@ def organize_library(
 
     counts = report.summary_counts()
     logger.info(
-        "Completed: total=%d full=%d rg_only=%d unchanged=%d skipped=%d errors=%d "
+        "Completed: total=%d full=%d tag+path=%d rg_only=%d unchanged=%d skipped=%d errors=%d "
         "lookup(mb=%d,discogs=%d,miss=%d) jp_artist(applied=%d,compliant=%d,unresolved=%d) "
         "ignored_dirs=%d",
         counts["tracks_total"],
         counts["action_full"],
+        counts["action_tag_and_path_only"],
         counts["action_replaygain_only"],
         counts["action_unchanged"],
         counts["tracks_skipped"],

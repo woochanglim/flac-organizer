@@ -6,3 +6,16 @@ tests/
 sample_inbox/
 sample_library/
 *.egg-info/
+@eaDir/
+#recycle/
+#snapshot/
+*.flac
+*.m4a
+*.mp3
+*.aac
+*.ogg
+*.dsf
+*.dff
+*.iso
+*.log
+*.json

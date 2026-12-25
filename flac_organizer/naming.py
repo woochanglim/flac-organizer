@@ -1,8 +1,9 @@
-"""Path sanitization and folder/filename formatting for FLAC libraries.
+"""Path sanitization and folder/filename formatting for multi-format audio libraries.
 
 Target format:
-    Artist / [YYYY.mm.dd] Album / 01. Title.flac
-    (Multi-disc: 101. Title.flac, 201. Title.flac)
+    Artist / [YYYY.mm.dd] Album [Quality] / 01. Title.<ext>
+    (Multi-disc: 101. Title.<ext>, 201. Title.<ext>)
+    (SACD ISO: Artist / [YYYY.mm.dd] Album [DSD64] / Album.iso)
 """
 
 from __future__ import annotations
@@ -82,7 +83,6 @@ def sanitize_component(name: str, cfg: NamingConfig, suffix: str = "") -> str:
         max_bytes = 16
     encoded = text.encode("utf-8")
     if len(encoded) > max_bytes:
-        # Trim on character boundaries
         trimmed = text
         while len(trimmed.encode("utf-8")) > max_bytes:
             trimmed = trimmed[:-1]
@@ -91,13 +91,24 @@ def sanitize_component(name: str, cfg: NamingConfig, suffix: str = "") -> str:
     return f"{text}{suffix}"
 
 
-def format_album_folder(album: str, date: ParsedDate | None, cfg: NamingConfig) -> str:
-    """Format `[YYYY.mm.dd] Album` (or `[YYYY.mm] Album`, `[YYYY] Album`, `Album`)."""
+def format_album_folder(
+    album: str,
+    date: ParsedDate | None,
+    cfg: NamingConfig,
+    quality_suffix: str = "",
+) -> str:
+    """Format `[YYYY.mm.dd] Album [Quality]` (or `[YYYY.mm]`, `[YYYY]`, `Album [Quality]`)."""
     if date is not None:
         date_str = date.format(cfg.date_separator)
         raw = f"[{date_str}] {album}"
     else:
         raw = album
+
+    if cfg.append_quality_suffix and quality_suffix:
+        q = quality_suffix.strip()
+        if q and not raw.lower().endswith(q.lower()):
+            raw = f"{raw} {q}"
+
     return sanitize_component(raw, cfg)
 
 
@@ -125,9 +136,24 @@ def format_track_filename(
     max_track_num: int = 99,
     ext: str = ".flac",
 ) -> str:
-    """Format `01. Title.flac` or `101. Title.flac`."""
+    """Format `01. Title.<ext>` or `101. Title.<ext>`."""
     prefix = format_track_prefix(track_num, disc_num, is_multi_disc, max_track_num)
     base = f"{prefix} {title}"
+    return sanitize_component(base, cfg, suffix=ext)
+
+
+def format_disc_image_filename(
+    album: str,
+    disc_num: int | None,
+    is_multi_disc: bool,
+    cfg: NamingConfig,
+    ext: str = ".iso",
+) -> str:
+    """Format SACD ISO filename: `Album.iso` or `Album (Disc 1).iso`."""
+    if is_multi_disc and disc_num is not None and disc_num > 0:
+        base = f"{album} (Disc {disc_num})"
+    else:
+        base = album
     return sanitize_component(base, cfg, suffix=ext)
 
 
@@ -157,24 +183,36 @@ def build_relative_target(
     artist: str,
     album: str,
     date: ParsedDate | None,
-    track_num: int,
-    title: str,
+    track_num: int | None,
+    title: str | None,
     disc_num: int | None,
     is_multi_disc: bool,
     cfg: NamingConfig,
     max_track_num: int = 99,
     ext: str = ".flac",
+    quality_suffix: str = "",
+    is_disc_image: bool = False,
 ) -> Path:
-    """Build relative target path `Artist/[YYYY.mm.dd] Album/01. Title.flac`."""
+    """Build relative target path `Artist/[YYYY.mm.dd] Album [Quality]/01. Title.<ext>`."""
     artist_dir = sanitize_component(artist, cfg)
-    album_dir = format_album_folder(album, date, cfg)
-    filename = format_track_filename(
-        track_num=track_num,
-        title=title,
-        disc_num=disc_num,
-        is_multi_disc=is_multi_disc,
-        cfg=cfg,
-        max_track_num=max_track_num,
-        ext=ext,
-    )
+    album_dir = format_album_folder(album, date, cfg, quality_suffix=quality_suffix)
+    if is_disc_image:
+        filename = format_disc_image_filename(
+            album=album,
+            disc_num=disc_num,
+            is_multi_disc=is_multi_disc,
+            cfg=cfg,
+            ext=ext,
+        )
+    else:
+        assert track_num is not None and title is not None
+        filename = format_track_filename(
+            track_num=track_num,
+            title=title,
+            disc_num=disc_num,
+            is_multi_disc=is_multi_disc,
+            cfg=cfg,
+            max_track_num=max_track_num,
+            ext=ext,
+        )
     return Path(artist_dir) / album_dir / filename

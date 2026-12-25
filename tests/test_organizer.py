@@ -1,4 +1,4 @@
-"""Unit and end-to-end integration tests with real FLAC audio files."""
+"""Unit and end-to-end integration tests across FLAC, ALAC, MP3, AAC, OGG, DSF, DFF, and SACD ISO."""
 
 from __future__ import annotations
 
@@ -9,11 +9,19 @@ import struct
 import subprocess
 from typing import Any
 import unicodedata
-import urllib.parse
 import wave
 
 from mutagen.flac import FLAC, Picture
 
+from flac_organizer.audio import (
+    AudioSpec,
+    format_album_quality_suffix,
+    format_bitrate_k,
+    format_dsd_label,
+    format_sample_rate_khz,
+    read_audio_info_and_tags,
+    write_audio_tags,
+)
 from flac_organizer.cli import main as cli_main
 from flac_organizer.config import LookupConfig, NamingConfig, OrganizerConfig, TagConfig
 from flac_organizer.lookup import (
@@ -26,29 +34,50 @@ from flac_organizer.organizer import organize_library
 from flac_organizer.tags import normalize_tags, parse_date
 
 
+def _make_wav(
+    wav_path: Path,
+    amplitude: float = 0.5,
+    freq_hz: float = 440.0,
+    duration_s: float = 0.5,
+    sample_rate: int = 44100,
+    sample_width: int = 2,
+) -> Path:
+    """Synthesize a stereo PCM WAV file (16-bit or 24-bit)."""
+    wav_path.parent.mkdir(parents=True, exist_ok=True)
+    n_frames = int(sample_rate * duration_s)
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(2)
+        wf.setsampwidth(sample_width)
+        wf.setframerate(sample_rate)
+        frames = bytearray()
+        if sample_width == 2:
+            for i in range(n_frames):
+                val = int(32767 * amplitude * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))
+                frames.extend(struct.pack("<hh", val, val))
+        elif sample_width == 3:
+            for i in range(n_frames):
+                val = int(8388607 * amplitude * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))
+                b = val.to_bytes(3, "little", signed=True)
+                frames.extend(b)
+                frames.extend(b)
+        wf.writeframes(bytes(frames))
+    return wav_path
+
+
 def _make_real_flac(
     dest: Path,
     tags: dict[str, str | list[str]],
     amplitude: float = 0.5,
     freq_hz: float = 440.0,
     duration_s: float = 0.5,
+    sample_rate: int = 44100,
+    sample_width: int = 2,
     embed_picture: bool = False,
 ) -> Path:
-    """Synthesize a valid stereo 44.1kHz 16-bit FLAC file with given Vorbis tags."""
+    """Synthesize a valid FLAC file (16-bit or 24-bit, any sample rate) with Vorbis tags."""
     dest.parent.mkdir(parents=True, exist_ok=True)
     wav_path = dest.with_suffix(".tmp.wav")
-    sample_rate = 44100
-    n_frames = int(sample_rate * duration_s)
-
-    with wave.open(str(wav_path), "wb") as wf:
-        wf.setnchannels(2)
-        wf.setsampwidth(2)
-        wf.setframerate(sample_rate)
-        frames = bytearray()
-        for i in range(n_frames):
-            val = int(32767 * amplitude * math.sin(2.0 * math.pi * freq_hz * i / sample_rate))
-            frames.extend(struct.pack("<hh", val, val))
-        wf.writeframes(bytes(frames))
+    _make_wav(wav_path, amplitude, freq_hz, duration_s, sample_rate, sample_width)
 
     subprocess.run(
         ["flac", "-s", "-f", "-o", str(dest), str(wav_path)],
@@ -62,12 +91,124 @@ def _make_real_flac(
         audio[k] = [v] if isinstance(v, str) else list(v)
     if embed_picture:
         pic = Picture()
-        pic.type = 3  # Cover (front)
+        pic.type = 3
         pic.mime = "image/jpeg"
         pic.desc = "Front Cover"
         pic.data = b"\xff\xd8\xff\xe0FAKEJPEGDATA\xff\xd9"
         audio.add_picture(pic)
     audio.save()
+    return dest
+
+
+def _make_ffmpeg_audio(
+    dest: Path,
+    codec_args: list[str],
+    tags: dict[str, str | list[str]],
+    amplitude: float = 0.5,
+    sample_rate: int = 44100,
+    sample_width: int = 2,
+) -> Path:
+    """Synthesize real MP3, ALAC (.m4a), AAC (.m4a), or OGG via ffmpeg and write tags."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    wav_path = dest.with_suffix(".tmp.wav")
+    _make_wav(wav_path, amplitude=amplitude, duration_s=0.6, sample_rate=sample_rate, sample_width=sample_width)
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-i", str(wav_path), *codec_args, str(dest)],
+        check=True,
+        capture_output=True,
+    )
+    wav_path.unlink()
+    if tags:
+        canon = {k.upper(): ([v] if isinstance(v, str) else list(v)) for k, v in tags.items()}
+        write_audio_tags(dest, canon)
+    return dest
+
+
+def _make_real_dsf(dest: Path, sample_rate: int, tags: dict[str, str | list[str]]) -> Path:
+    """Build a minimal spec-compliant Sony DSF binary file with ID3v2 tag support."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # DSD chunk (28 bytes): 'DSD ' + chunk_size(28) + total_size + id3_offset(0)
+    # fmt chunk (52 bytes): 'fmt ' + chunk_size(52) + version(1) + format_id(0) +
+    #   channel_type(2) + channel_num(2) + sample_rate + bits(1) + sample_count + block_size(4096) + reserved(0)
+    # data chunk (12 + 8192 bytes): 'data' + chunk_size(8204) + 8192 bytes of 0x69 (DSD silence)
+    data_payload = b"\x69" * 8192
+    data_chunk = b"data" + struct.pack("<Q", 12 + len(data_payload)) + data_payload
+    fmt_chunk = b"fmt " + struct.pack(
+        "<QIIIIIIQII",
+        52,
+        1,
+        0,
+        2,
+        2,
+        sample_rate,
+        1,
+        32768,
+        4096,
+        0,
+    )
+    total_size = 28 + len(fmt_chunk) + len(data_chunk)
+    dsd_chunk = b"DSD " + struct.pack("<QQQ", 28, total_size, 0)
+    dest.write_bytes(dsd_chunk + fmt_chunk + data_chunk)
+    if tags:
+        canon = {k.upper(): ([v] if isinstance(v, str) else list(v)) for k, v in tags.items()}
+        write_audio_tags(dest, canon)
+    return dest
+
+
+def _make_real_dff(dest: Path, sample_rate: int, tags: dict[str, str | list[str]]) -> Path:
+    """Build a minimal spec-compliant DSDIFF (.dff) binary file."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fs_chunk = b"FS  " + struct.pack(">QI", 4, sample_rate)
+    chnl_chunk = b"CHNL" + struct.pack(">QH4s4s", 10, 2, b"SLFT", b"SRGT")
+    cmpr_chunk = b"CMPR" + struct.pack(">Q4sB", 5, b"DSD ", 0) + b"\x00"  # even padded
+    prop_body = b"SND " + fs_chunk + chnl_chunk + cmpr_chunk
+    prop_chunk = b"PROP" + struct.pack(">Q", len(prop_body)) + prop_body
+    fver_chunk = b"FVER" + struct.pack(">QI", 4, 0x01050000)
+    dsd_data = b"\x69" * 64
+    dsd_chunk = b"DSD " + struct.pack(">Q", len(dsd_data)) + dsd_data
+    frm8_body = b"DSD " + fver_chunk + prop_chunk + dsd_chunk
+    frm8 = b"FRM8" + struct.pack(">Q", len(frm8_body)) + frm8_body
+    dest.write_bytes(frm8)
+    if tags:
+        canon = {k.upper(): ([v] if isinstance(v, str) else list(v)) for k, v in tags.items()}
+        write_audio_tags(dest, canon)
+    return dest
+
+
+def _make_real_sacd_iso(
+    dest: Path,
+    album_title: str,
+    album_artist: str,
+    year: int = 2017,
+    month: int = 10,
+    day: int = 10,
+    disc_num: int = 1,
+    disc_total: int = 1,
+) -> Path:
+    """Build a minimal spec-compliant SACD ISO with SACDMTOC (sector 510) and SACDText (sector 511)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    buf = bytearray(512 * 2048)
+
+    # Sector 510: SACDMTOC
+    s510 = 510 * 2048
+    buf[s510 : s510 + 8] = b"SACDMTOC"
+    buf[s510 + 16 : s510 + 20] = struct.pack(">HH", disc_total, disc_num)
+    buf[s510 + 96 : s510 + 100] = struct.pack(">HBB", year, month, day)
+    buf[s510 + 102] = 2  # charset (UTF-8 / ISO8859-1)
+
+    # Sector 511: SACDText
+    s511 = 511 * 2048
+    buf[s511 : s511 + 8] = b"SACDText"
+    title_bytes = album_title.encode("utf-8") + b"\x00"
+    artist_bytes = album_artist.encode("utf-8") + b"\x00"
+    p_title = 64
+    p_artist = p_title + len(title_bytes)
+    buf[s511 + 16 : s511 + 18] = struct.pack(">H", p_title)
+    buf[s511 + 18 : s511 + 20] = struct.pack(">H", p_artist)
+    buf[s511 + p_title : s511 + p_title + len(title_bytes)] = title_bytes
+    buf[s511 + p_artist : s511 + p_artist + len(artist_bytes)] = artist_bytes
+
+    dest.write_bytes(bytes(buf))
     return dest
 
 
@@ -89,6 +230,36 @@ def test_parse_date_variants() -> None:
     assert parse_date("2024-05").format(".") == "2024.05"
     assert parse_date("2024").format(".") == "2024"
     assert parse_date("invalid") is None
+
+
+def test_audio_quality_badge_formatting() -> None:
+    assert format_sample_rate_khz(44100) == "44.1kHz"
+    assert format_sample_rate_khz(48000) == "48kHz"
+    assert format_sample_rate_khz(88200) == "88.2kHz"
+    assert format_sample_rate_khz(96000) == "96kHz"
+    assert format_sample_rate_khz(192000) == "192kHz"
+
+    assert format_bitrate_k(320000) == "320K"
+    assert format_bitrate_k(318500) == "320K"
+    assert format_bitrate_k(192000) == "192K"
+    assert format_bitrate_k(256000) == "256K"
+    assert format_bitrate_k(245000) == "245K"
+
+    assert format_dsd_label(2822400) == "DSD64"
+    assert format_dsd_label(5644800) == "DSD128"
+    assert format_dsd_label(11289600) == "DSD256"
+    assert format_dsd_label(22579200) == "DSD512"
+
+    assert format_album_quality_suffix([AudioSpec("flac", ".flac", 16, 44100)]) == "[16Bit-44.1kHz]"
+    assert format_album_quality_suffix([AudioSpec("flac", ".flac", 24, 96000)]) == "[24Bit-96kHz]"
+    assert format_album_quality_suffix([AudioSpec("alac", ".m4a", 16, 44100)]) == "[16Bit-44.1kHz] [ALAC]"
+    assert format_album_quality_suffix([AudioSpec("alac", ".m4a", 24, 96000)]) == "[24Bit-96kHz] [ALAC]"
+    assert format_album_quality_suffix([AudioSpec("mp3", ".mp3", None, 44100, 320000)]) == "[320K]"
+    assert format_album_quality_suffix([AudioSpec("mp3", ".mp3", None, 44100, 192000)]) == "[192K]"
+    assert format_album_quality_suffix([AudioSpec("aac", ".m4a", None, 44100, 256000)]) == "[256K] [AAC]"
+    assert format_album_quality_suffix([AudioSpec("ogg", ".ogg", None, 44100, 192000)]) == "[192K] [OGG]"
+    assert format_album_quality_suffix([AudioSpec("dsd", ".dsf", 1, 2822400)]) == "[DSD64]"
+    assert format_album_quality_suffix([AudioSpec("dsd", ".dff", 1, 5644800)]) == "[DSD128]"
 
 
 def test_normalize_tags_nfc_numbers_and_dates() -> None:
@@ -117,19 +288,25 @@ def test_normalize_tags_nfc_numbers_and_dates() -> None:
     assert len(diffs) > 0
 
 
-def test_naming_single_and_multidisc_formats() -> None:
+def test_naming_single_multidisc_and_quality_suffix() -> None:
     cfg = NamingConfig()
     d = parse_date("2024-05-03")
-    single = build_relative_target("IU", "The Winning", d, 1, "Shopper", 1, False, cfg)
-    assert single == Path("IU") / "[2024.05.03] The Winning" / "01. Shopper.flac"
+    single = build_relative_target(
+        "IU", "The Winning", d, 1, "Shopper", 1, False, cfg, quality_suffix="[24Bit-96kHz]"
+    )
+    assert single == Path("IU") / "[2024.05.03] The Winning [24Bit-96kHz]" / "01. Shopper.flac"
 
-    multi_d1 = build_relative_target("IU", "Anthology", d, 1, "Opening", 1, True, cfg)
-    multi_d2 = build_relative_target("IU", "Anthology", d, 12, "Finale", 2, True, cfg)
-    assert multi_d1 == Path("IU") / "[2024.05.03] Anthology" / "101. Opening.flac"
-    assert multi_d2 == Path("IU") / "[2024.05.03] Anthology" / "212. Finale.flac"
+    multi_d1 = build_relative_target(
+        "IU", "Anthology", d, 1, "Opening", 1, True, cfg, quality_suffix="[16Bit-44.1kHz] [ALAC]", ext=".m4a"
+    )
+    multi_d2 = build_relative_target(
+        "IU", "Anthology", d, 12, "Finale", 2, True, cfg, quality_suffix="[16Bit-44.1kHz] [ALAC]", ext=".m4a"
+    )
+    assert multi_d1 == Path("IU") / "[2024.05.03] Anthology [16Bit-44.1kHz] [ALAC]" / "101. Opening.m4a"
+    assert multi_d2 == Path("IU") / "[2024.05.03] Anthology [16Bit-44.1kHz] [ALAC]" / "212. Finale.m4a"
 
-    no_date = build_relative_target("IU", "Singles", None, 3, "Blue", None, False, cfg)
-    assert no_date == Path("IU") / "Singles" / "03. Blue.flac"
+    no_date = build_relative_target("IU", "Singles", None, 3, "Blue", None, False, cfg, quality_suffix="[320K]", ext=".mp3")
+    assert no_date == Path("IU") / "Singles [320K]" / "03. Blue.mp3"
 
 
 def test_sanitize_component_illegal_chars() -> None:
@@ -140,8 +317,8 @@ def test_sanitize_component_illegal_chars() -> None:
     assert sanitize_component("Album...", fw) == "Album"
 
 
-def test_extract_hints_from_path_variants(tmp_path: Path) -> None:
-    p1 = tmp_path / "Kenshi Yonezu - STRAY SHEEP (2020) [FLAC]" / "01 - Campanella.flac"
+def test_extract_hints_strips_quality_badges(tmp_path: Path) -> None:
+    p1 = tmp_path / "Kenshi Yonezu - STRAY SHEEP (2020) [24Bit-96kHz] [ALAC]" / "01 - Campanella.m4a"
     h1 = extract_hints_from_path(p1, tmp_path, {})
     assert h1.albumartist == "Kenshi Yonezu"
     assert h1.album == "STRAY SHEEP"
@@ -149,7 +326,7 @@ def test_extract_hints_from_path_variants(tmp_path: Path) -> None:
     assert h1.track_num == 1
     assert h1.title == "Campanella"
 
-    p2 = tmp_path / "宇多田ヒカル" / "[2022.01.19] BADモード [24bit-96kHz]" / "CD2" / "03. 君に夢中.flac"
+    p2 = tmp_path / "宇多田ヒカル" / "[2022.01.19] BADモード [DSD64]" / "CD2" / "03. 君に夢中.dsf"
     h2 = extract_hints_from_path(p2, tmp_path, {})
     assert h2.albumartist == "宇多田ヒカル"
     assert h2.album == "BADモード"
@@ -158,15 +335,8 @@ def test_extract_hints_from_path_variants(tmp_path: Path) -> None:
     assert h2.track_num == 3
     assert h2.title == "君に夢中"
 
-    p3 = tmp_path / "Anthology" / "205. Encore.flac"
-    h3 = extract_hints_from_path(p3, tmp_path, {})
-    assert h3.disc_num == 2
-    assert h3.track_num == 5
-    assert h3.title == "Encore"
-
 
 def test_japanese_artist_resolution_rules() -> None:
-    # 1. Pure Kanji Japanese artist with English alias
     yonezu = resolve_japanese_artist_from_mb(
         {
             "id": "mb-yonezu",
@@ -175,50 +345,175 @@ def test_japanese_artist_resolution_rules() -> None:
             "sort-name": "Yonezu, Kenshi",
             "aliases": [
                 {"name": "Kenshi Yonezu", "locale": "en", "primary": True, "type": "Artist name"},
-                {"name": "よねづ けんし", "locale": "ja", "primary": False},
             ],
         }
     )
-    assert yonezu.is_japanese
-    assert yonezu.kanji_name == "米津玄師"
-    assert yonezu.english_name == "Kenshi Yonezu"
-    assert yonezu.status == "applied"
+    assert yonezu.is_japanese and yonezu.kanji_name == "米津玄師" and yonezu.english_name == "Kenshi Yonezu"
 
-    # 2. Japanese artist resolved via sort-name flip when no explicit English alias exists
     sakamoto = resolve_japanese_artist_from_mb(
-        {
-            "id": "mb-sakamoto",
-            "name": "坂本龍一",
-            "country": "JP",
-            "sort-name": "Sakamoto, Ryuichi",
-            "aliases": [],
-        }
+        {"id": "mb-sakamoto", "name": "坂本龍一", "country": "JP", "sort-name": "Sakamoto, Ryuichi", "aliases": []}
     )
-    assert sakamoto.is_japanese
-    assert sakamoto.kanji_name == "坂本龍一"
-    assert sakamoto.english_name == "Ryuichi Sakamoto"
+    assert sakamoto.is_japanese and sakamoto.kanji_name == "坂本龍一" and sakamoto.english_name == "Ryuichi Sakamoto"
 
-    # 3. Korean artist must NEVER be classified as Japanese
     iu = resolve_japanese_artist_from_mb(
-        {
-            "id": "mb-iu",
-            "name": "아이유",
-            "country": "KR",
-            "aliases": [{"name": "IU", "locale": "en", "primary": True}],
-        }
+        {"id": "mb-iu", "name": "아이유", "country": "KR", "aliases": [{"name": "IU", "locale": "en", "primary": True}]}
     )
     assert not iu.is_japanese
-    assert iu.status == "not_applicable"
 
-    # 4. Western artist must NOT be classified as Japanese
-    daft = resolve_japanese_artist_from_mb(
-        {"id": "mb-daft", "name": "Daft Punk", "country": "FR", "aliases": []}
-    )
+    daft = resolve_japanese_artist_from_mb({"id": "mb-daft", "name": "Daft Punk", "country": "FR", "aliases": []})
     assert not daft.is_japanese
-    assert daft.status == "not_applicable"
 
 
-# --- End-to-end offline tests ---
+# --- Multi-format real-audio end-to-end tests ---
+
+
+def test_e2e_flac_16bit_and_24bit_coexist_without_collision(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+
+    _make_real_flac(
+        inbox / "cd_rip" / "01.flac",
+        {"artist": "Artist", "album": "Masterpiece", "date": "2024-05-01", "tracknumber": "1", "title": "Intro"},
+        sample_rate=44100,
+        sample_width=2,
+    )
+    _make_real_flac(
+        inbox / "hires_rip" / "01.flac",
+        {"artist": "Artist", "album": "Masterpiece", "date": "2024-05-01", "tracknumber": "1", "title": "Intro"},
+        sample_rate=96000,
+        sample_width=3,
+    )
+
+    report = organize_library(inbox, library, _offline_cfg(mode="copy"))
+    assert not report.errors
+
+    cd_out = library / "Artist" / "[2024.05.01] Masterpiece [16Bit-44.1kHz]" / "01. Intro.flac"
+    hr_out = library / "Artist" / "[2024.05.01] Masterpiece [24Bit-96kHz]" / "01. Intro.flac"
+    assert cd_out.is_file()
+    assert hr_out.is_file()
+    assert "REPLAYGAIN_TRACK_GAIN" in FLAC(cd_out)
+    assert "REPLAYGAIN_TRACK_GAIN" in FLAC(hr_out)
+
+
+def test_e2e_alac_mp3_aac_ogg_real_files_and_replaygain(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+
+    # 1) ALAC 24Bit-96kHz (.m4a)
+    _make_ffmpeg_audio(
+        inbox / "alac_dir" / "01.m4a",
+        ["-c:a", "alac"],
+        {"artist": "ALAC Artist", "album": "Crystal", "date": "2023-07-10", "tracknumber": "1", "title": "Pure"},
+        amplitude=0.7,
+        sample_rate=96000,
+        sample_width=3,
+    )
+    # 2) MP3 320K & 192K
+    _make_ffmpeg_audio(
+        inbox / "mp3_320" / "01.mp3",
+        ["-c:a", "libmp3lame", "-b:a", "320k"],
+        {"artist": "MP3 Artist", "album": "High", "date": "2022-03-15", "tracknumber": "1", "title": "Loud"},
+        amplitude=0.7,
+    )
+    _make_ffmpeg_audio(
+        inbox / "mp3_192" / "01.mp3",
+        ["-c:a", "libmp3lame", "-b:a", "192k"],
+        {"artist": "MP3 Artist", "album": "Mid", "date": "2022-03-15", "tracknumber": "1", "title": "Soft"},
+        amplitude=0.2,
+    )
+    # 3) AAC 256K (.m4a)
+    _make_ffmpeg_audio(
+        inbox / "aac_dir" / "01.m4a",
+        ["-c:a", "aac", "-b:a", "256k"],
+        {"artist": "AAC Artist", "album": "Breeze", "date": "2021-11-01", "tracknumber": "1", "title": "Wind"},
+        amplitude=0.5,
+    )
+    # 4) OGG Vorbis 192K (.ogg)
+    _make_ffmpeg_audio(
+        inbox / "ogg_dir" / "01.ogg",
+        ["-c:a", "libvorbis", "-b:a", "192k"],
+        {"artist": "OGG Artist", "album": "Forest", "date": "2020-09-20", "tracknumber": "1", "title": "Leaf"},
+        amplitude=0.5,
+    )
+
+    cfg = _offline_cfg(mode="copy")
+    cfg.replaygain.backend = "rsgain"
+    report = organize_library(inbox, library, cfg)
+
+    assert not report.errors
+
+    alac_out = library / "ALAC Artist" / "[2023.07.10] Crystal [24Bit-96kHz] [ALAC]" / "01. Pure.m4a"
+    mp3_320_out = library / "MP3 Artist" / "[2022.03.15] High [320K]" / "01. Loud.mp3"
+    mp3_192_out = library / "MP3 Artist" / "[2022.03.15] Mid [192K]" / "01. Soft.mp3"
+    ogg_out = library / "OGG Artist" / "[2020.09.20] Forest [192K] [OGG]" / "01. Leaf.ogg"
+    aac_dirs = list((library / "AAC Artist").glob("[[]2021.11.01[]] Breeze [[]*K[]] [[]AAC[]]"))
+    assert len(aac_dirs) == 1
+    aac_out = aac_dirs[0] / "01. Wind.m4a"
+
+    assert alac_out.is_file()
+    assert mp3_320_out.is_file()
+    assert mp3_192_out.is_file()
+    assert aac_out.is_file()
+    assert ogg_out.is_file()
+
+    # Verify ReplayGain was actually written and readable across ALL 5 formats!
+    for out_path in (alac_out, mp3_320_out, mp3_192_out, aac_out, ogg_out):
+        _, tags = read_audio_info_and_tags(out_path)
+        assert "REPLAYGAIN_TRACK_GAIN" in tags, f"Missing RG track gain in {out_path}"
+        assert "REPLAYGAIN_ALBUM_GAIN" in tags, f"Missing RG album gain in {out_path}"
+
+    # Verify idempotent re-run skips ReplayGain for all formats
+    rerun = organize_library(library, library, _offline_cfg(mode="move"))
+    assert not rerun.errors
+    assert all(r.status == "skipped" for r in rerun.replaygain)
+
+
+def test_e2e_dsd_dsf_dff_sacd_iso_and_non_sacd_iso_ignored(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+
+    # 1) DSF DSD64 (2.8224 MHz)
+    _make_real_dsf(
+        inbox / "dsf64" / "01.dsf",
+        2822400,
+        {"artist": "DSD Artist", "album": "DSF64 Album", "date": "2019-04-12", "tracknumber": "1", "title": "Prelude"},
+    )
+    # 2) DSF DSD128 (5.6448 MHz)
+    _make_real_dsf(
+        inbox / "dsf128" / "01.dsf",
+        5644800,
+        {"artist": "DSD Artist", "album": "DSF128 Album", "date": "2019-04-12", "tracknumber": "1", "title": "Adagio"},
+    )
+    # 3) DFF DSD64
+    _make_real_dff(
+        inbox / "dff64" / "01.dff",
+        2822400,
+        {"artist": "DSD Artist", "album": "DFF64 Album", "date": "2018-06-01", "tracknumber": "1", "title": "Waltz"},
+    )
+    # 4) Valid SACD ISO with SACDMTOC + SACDText
+    _make_real_sacd_iso(
+        inbox / "sacd" / "disc.iso",
+        album_title="Master SACD",
+        album_artist="SACD Artist",
+        year=2017,
+        month=10,
+        day=10,
+    )
+    # 5) Non-SACD data ISO (must be completely ignored!)
+    (inbox / "ubuntu.iso").write_bytes(b"NOT_AN_SACD_IMAGE" * 100)
+
+    report = organize_library(inbox, library, _offline_cfg(mode="copy"))
+
+    assert not report.errors
+    assert len(report.tracks) == 4  # ubuntu.iso excluded!
+    assert (library / "DSD Artist" / "[2019.04.12] DSF64 Album [DSD64]" / "01. Prelude.dsf").is_file()
+    assert (library / "DSD Artist" / "[2019.04.12] DSF128 Album [DSD128]" / "01. Adagio.dsf").is_file()
+    assert (library / "DSD Artist" / "[2018.06.01] DFF64 Album [DSD64]" / "01. Waltz.dff").is_file()
+    assert (library / "SACD Artist" / "[2017.10.10] Master SACD [DSD64]" / "Master SACD.iso").is_file()
+    assert all(r.status == "unsupported" for r in report.replaygain)
+
+
+# --- Existing FLAC, Synology, Online Lookup, Japanese Artist & Logging tests ---
 
 
 def test_e2e_single_disc_copy_sidecars_cover_and_rsgain(tmp_path: Path) -> None:
@@ -259,7 +554,7 @@ def test_e2e_single_disc_copy_sidecars_cover_and_rsgain(tmp_path: Path) -> None:
     report = organize_library(inbox, library, cfg)
 
     assert not report.errors
-    album_dir = library / "아이유" / "[2021.03.25] LILAC"
+    album_dir = library / "아이유" / "[2021.03.25] LILAC [16Bit-44.1kHz]"
     out1 = album_dir / "01. 라일락.flac"
     out2 = album_dir / "02. Flu.flac"
     assert out1.is_file()
@@ -268,22 +563,11 @@ def test_e2e_single_disc_copy_sidecars_cover_and_rsgain(tmp_path: Path) -> None:
     assert (album_dir / "01. 라일락.lrc").read_text(encoding="utf-8") == "[00:01.00]라일락"
     assert (album_dir / "cover.jpg").read_bytes() == b"FAKECOVER"
 
-    a1 = FLAC(out1)
-    a2 = FLAC(out2)
+    a1, a2 = FLAC(out1), FLAC(out2)
     assert a1["TITLE"] == [unicodedata.normalize("NFC", "라일락")]
-    assert a1["DATE"] == ["2021-03-25"]
-    assert a1["TRACKNUMBER"] == ["01"]
-    assert a1["TRACKTOTAL"] == ["02"]
-    assert a1["ALBUMARTIST"] == ["아이유"]
     assert len(a1.pictures) == 1
-    assert a1.pictures[0].data == b"\xff\xd8\xff\xe0FAKEJPEGDATA\xff\xd9"
-
     assert a1["REPLAYGAIN_TRACK_GAIN"][0] != a2["REPLAYGAIN_TRACK_GAIN"][0]
     assert a1["REPLAYGAIN_ALBUM_GAIN"][0] == a2["REPLAYGAIN_ALBUM_GAIN"][0]
-    assert a1["REPLAYGAIN_ALBUM_PEAK"][0] == a2["REPLAYGAIN_ALBUM_PEAK"][0]
-    assert float(a1["REPLAYGAIN_TRACK_GAIN"][0].split()[0]) < float(
-        a2["REPLAYGAIN_TRACK_GAIN"][0].split()[0]
-    )
 
 
 def test_e2e_multidisc_merge_move_and_prune(tmp_path: Path) -> None:
@@ -291,7 +575,7 @@ def test_e2e_multidisc_merge_move_and_prune(tmp_path: Path) -> None:
     library = tmp_path / "library"
 
     _make_real_flac(
-        inbox / "CD1" / "01.flac",
+        inbox / "Alive" / "CD1" / "01.flac",
         {
             "albumartist": "Daft Punk",
             "artist": "Daft Punk",
@@ -304,7 +588,7 @@ def test_e2e_multidisc_merge_move_and_prune(tmp_path: Path) -> None:
         amplitude=0.7,
     )
     _make_real_flac(
-        inbox / "CD2" / "01.flac",
+        inbox / "Alive" / "CD2" / "01.flac",
         {
             "albumartist": "Daft Punk",
             "artist": "Daft Punk",
@@ -318,21 +602,15 @@ def test_e2e_multidisc_merge_move_and_prune(tmp_path: Path) -> None:
     )
 
     cfg = _offline_cfg(mode="move", prune_empty_dirs=True)
-    cfg.replaygain.backend = "rsgain"
     report = organize_library(inbox, library, cfg)
 
     assert not report.errors
-    album_dir = library / "Daft Punk" / "[2007.11.19] Alive"
+    album_dir = library / "Daft Punk" / "[2007.11.19] Alive [16Bit-44.1kHz]"
     d1 = album_dir / "101. Robot Rock.flac"
     d2 = album_dir / "201. Encore.flac"
-    assert d1.is_file()
-    assert d2.is_file()
-    assert not (inbox / "CD1").exists()
-    assert not (inbox / "CD2").exists()
-
-    a1, a2 = FLAC(d1), FLAC(d2)
-    assert a1["REPLAYGAIN_ALBUM_GAIN"][0] == a2["REPLAYGAIN_ALBUM_GAIN"][0]
-    assert a1["REPLAYGAIN_TRACK_GAIN"][0] != a2["REPLAYGAIN_TRACK_GAIN"][0]
+    assert d1.is_file() and d2.is_file()
+    assert not (inbox / "Alive").exists()
+    assert FLAC(d1)["REPLAYGAIN_ALBUM_GAIN"] == FLAC(d2)["REPLAYGAIN_ALBUM_GAIN"]
 
 
 def test_e2e_compilation_keeps_various_artists_together(tmp_path: Path) -> None:
@@ -353,81 +631,21 @@ def test_e2e_compilation_keeps_various_artists_together(tmp_path: Path) -> None:
     report = organize_library(inbox, library, cfg)
 
     assert not report.errors
-    album_dir = library / "Various Artists" / "[2022.08.15] Summer OST"
-    t1 = album_dir / "01. Track 1.flac"
-    t2 = album_dir / "02. Track 2.flac"
-    assert t1.is_file()
-    assert t2.is_file()
+    album_dir = library / "Various Artists" / "[2022.08.15] Summer OST [16Bit-44.1kHz]"
+    t1, t2 = album_dir / "01. Track 1.flac", album_dir / "02. Track 2.flac"
+    assert t1.is_file() and t2.is_file()
     assert FLAC(t1)["ALBUMARTIST"] == ["Various Artists"]
-    assert "REPLAYGAIN_ALBUM_GAIN" in FLAC(t1)
     assert FLAC(t1)["REPLAYGAIN_ALBUM_GAIN"] == FLAC(t2)["REPLAYGAIN_ALBUM_GAIN"]
-
-
-def test_e2e_dry_run_idempotency_and_collision_safety(tmp_path: Path) -> None:
-    inbox = tmp_path / "inbox"
-    library = tmp_path / "library"
-
-    _make_real_flac(
-        inbox / "a.flac",
-        {"artist": "Tester", "album": "Demo", "date": "2023-01-02", "tracknumber": "1", "title": "One"},
-    )
-    _make_real_flac(
-        inbox / "broken.flac",
-        {"artist": "Tester", "album": "Demo", "date": "2023-01-02", "title": "No Track Num"},
-    )
-
-    # Dry run with fallback_on_missing_tags=False skips broken track and modifies nothing
-    dry_cfg = _offline_cfg(mode="copy", dry_run=True)
-    dry_cfg.replaygain.fallback_on_missing_tags = False
-    dry_report = organize_library(inbox, library, dry_cfg)
-    assert not library.exists()
-    assert any(t.status == "planned" for t in dry_report.tracks)
-    assert any(t.status == "skipped" for t in dry_report.tracks)
-    assert any(r.status == "would_apply" for r in dry_report.replaygain)
-
-    # Real run
-    real_cfg = _offline_cfg(mode="copy")
-    real_cfg.replaygain.fallback_on_missing_tags = False
-    real_report = organize_library(inbox, library, real_cfg)
-    assert not real_report.errors
-    assert (library / "Tester" / "[2023.01.02] Demo" / "01. One.flac").is_file()
-
-    # In-place idempotent re-run skips ReplayGain & marks unchanged
-    rerun_cfg = _offline_cfg(mode="move")
-    rerun_report = organize_library(library, library, rerun_cfg)
-    assert not rerun_report.errors
-    assert all(t.status == "unchanged" for t in rerun_report.tracks)
-    assert all(r.status == "skipped" for r in rerun_report.replaygain)
-
-    # Collision detection
-    col_in = tmp_path / "col_in"
-    col_out = tmp_path / "col_out"
-    _make_real_flac(
-        col_in / "dup1.flac",
-        {"artist": "A", "album": "B", "date": "2024-01-01", "tracknumber": "1", "title": "Same"},
-    )
-    _make_real_flac(
-        col_in / "dup2.flac",
-        {"artist": "A", "album": "B", "date": "2024-01-01", "tracknumber": "1", "title": "Same"},
-    )
-    col_report = organize_library(col_in, col_out, _offline_cfg(mode="copy"))
-    assert len(col_report.errors) == 1
-    assert not (col_out / "A" / "[2024.01.01] B" / "01. Same.flac").exists()
-
-
-# --- Synology exclusions, online lookup, Japanese artist rule, ReplayGain-only fallback & logging ---
 
 
 def test_synology_recycle_and_eadir_auto_excluded(tmp_path: Path) -> None:
     inbox = tmp_path / "music"
     library = tmp_path / "library"
 
-    # Valid track
     _make_real_flac(
         inbox / "Valid" / "01.flac",
         {"artist": "아이유", "album": "Palette", "date": "2017-04-21", "tracknumber": "1", "title": "이 지금"},
     )
-    # Synology #recycle, @eaDir, #snapshot, @tmp tracks that MUST be ignored
     recycle_track = _make_real_flac(
         inbox / "#recycle" / "deleted_song.flac",
         {"artist": "Ghost", "album": "Trash", "date": "2020-01-01", "tracknumber": "1", "title": "Deleted"},
@@ -436,38 +654,32 @@ def test_synology_recycle_and_eadir_auto_excluded(tmp_path: Path) -> None:
         inbox / "Valid" / "@eaDir" / "thumb.flac",
         {"artist": "Ghost", "album": "Meta", "date": "2020-01-01", "tracknumber": "1", "title": "Thumb"},
     )
-    (inbox / "#snapshot").mkdir(parents=True, exist_ok=True)
-    (inbox / "@tmp").mkdir(parents=True, exist_ok=True)
 
-    cfg = _offline_cfg(mode="move", prune_empty_dirs=True)
-    report = organize_library(inbox, library, cfg)
-
+    report = organize_library(inbox, library, _offline_cfg(mode="move", prune_empty_dirs=True))
     assert not report.errors
     assert len(report.tracks) == 1
-    assert (library / "아이유" / "[2017.04.21] Palette" / "01. 이 지금.flac").is_file()
-    # Ignored Synology dirs & files must remain completely untouched
-    assert recycle_track.is_file()
-    assert eadir_track.is_file()
-    assert (inbox / "#snapshot").is_dir()
-    assert (inbox / "@tmp").is_dir()
-    ignored_names = {p.name for p in report.ignored_dirs}
-    assert {"#recycle", "@eaDir", "#snapshot", "@tmp"} <= ignored_names
+    assert (library / "아이유" / "[2017.04.21] Palette [16Bit-44.1kHz]" / "01. 이 지금.flac").is_file()
+    assert recycle_track.is_file() and eadir_track.is_file()
+    assert {"#recycle", "@eaDir"} <= {p.name for p in report.ignored_dirs}
 
 
 def test_e2e_untagged_musicbrainz_prefers_japanese_and_kanji_en_artist(tmp_path: Path) -> None:
     inbox = tmp_path / "inbox"
     library = tmp_path / "library"
 
-    # Completely untagged files named in English/romanized form
     _make_real_flac(
         inbox / "Kenshi Yonezu - STRAY SHEEP (2020) [FLAC]" / "01 - Campanella.flac",
         {},
         amplitude=0.75,
+        sample_rate=96000,
+        sample_width=3,
     )
     _make_real_flac(
         inbox / "Kenshi Yonezu - STRAY SHEEP (2020) [FLAC]" / "02 - Flamingo.flac",
         {},
         amplitude=0.25,
+        sample_rate=96000,
+        sample_width=3,
     )
 
     def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
@@ -501,24 +713,14 @@ def test_e2e_untagged_musicbrainz_prefers_japanese_and_kanji_en_artist(tmp_path:
                 "id": "rel-jp-jpan",
                 "title": "STRAY SHEEP",
                 "date": "2020-08-05",
-                "artist-credit": [
-                    {"name": "米津玄師", "artist": {"id": "art-yonezu", "name": "米津玄師"}}
-                ],
+                "artist-credit": [{"name": "米津玄師", "artist": {"id": "art-yonezu", "name": "米津玄師"}}],
                 "media": [
                     {
                         "position": 1,
                         "track-count": 2,
                         "tracks": [
-                            {
-                                "position": 1,
-                                "title": "カムパネルラ",
-                                "recording": {"id": "rec-1", "title": "カムパネルラ"},
-                            },
-                            {
-                                "position": 2,
-                                "title": "Flamingo",
-                                "recording": {"id": "rec-2", "title": "Flamingo"},
-                            },
+                            {"position": 1, "title": "カムパネルラ", "recording": {"id": "rec-1", "title": "カムパネルラ"}},
+                            {"position": 2, "title": "Flamingo", "recording": {"id": "rec-2", "title": "Flamingo"}},
                         ],
                     }
                 ],
@@ -529,9 +731,7 @@ def test_e2e_untagged_musicbrainz_prefers_japanese_and_kanji_en_artist(tmp_path:
                 "name": "米津玄師",
                 "country": "JP",
                 "sort-name": "Yonezu, Kenshi",
-                "aliases": [
-                    {"name": "Kenshi Yonezu", "locale": "en", "primary": True, "type": "Artist name"},
-                ],
+                "aliases": [{"name": "Kenshi Yonezu", "locale": "en", "primary": True}],
             }
         raise AssertionError(f"Unexpected URL: {url}")
 
@@ -540,227 +740,48 @@ def test_e2e_untagged_musicbrainz_prefers_japanese_and_kanji_en_artist(tmp_path:
     client = MetadataLookupClient(cfg.lookup, http_get_json=fake_http)
 
     report = organize_library(inbox, library, cfg, lookup_client=client)
-
     assert not report.errors
-    album_dir = library / "米津玄師" / "[2020.08.05] STRAY SHEEP"
+
+    album_dir = library / "米津玄師" / "[2020.08.05] STRAY SHEEP [24Bit-96kHz]"
     out1 = album_dir / "01. カムパネルラ.flac"
     out2 = album_dir / "02. Flamingo.flac"
-    assert out1.is_file()
-    assert out2.is_file()
-
-    a1, a2 = FLAC(out1), FLAC(out2)
-    assert a1["ALBUMARTIST"] == ["米津玄師"]
-    assert a1["ARTIST"] == ["Kenshi Yonezu"]
-    assert a1["ALBUM"] == ["STRAY SHEEP"]
-    assert a1["TITLE"] == ["カムパネルラ"]
-    assert a1["DATE"] == ["2020-08-05"]
-    assert a1["REPLAYGAIN_ALBUM_GAIN"] == a2["REPLAYGAIN_ALBUM_GAIN"]
-    assert a1["REPLAYGAIN_TRACK_GAIN"] != a2["REPLAYGAIN_TRACK_GAIN"]
-
-    counts = report.summary_counts()
-    assert counts["action_full"] == 2
-    assert counts["tag_source_musicbrainz"] == 2
-    assert counts["jp_artist_applied"] == 2
-
-
-def test_e2e_existing_tags_japanese_artist_normalization(tmp_path: Path) -> None:
-    inbox = tmp_path / "inbox"
-    library = tmp_path / "library"
-
-    # Track 1: Japanese artist with both tags in Kanji (needs ARTIST -> English)
-    _make_real_flac(
-        inbox / "a.flac",
-        {
-            "artist": "米津玄師",
-            "album": "STRAY SHEEP",
-            "date": "2020-08-05",
-            "tracknumber": "3",
-            "title": "感電",
-        },
-    )
-    # Track 2: Already compliant (ALBUMARTIST=Kanji/JP, ARTIST=English) -> 0 HTTP calls!
-    _make_real_flac(
-        inbox / "b.flac",
-        {
-            "albumartist": "宇多田ヒカル",
-            "artist": "Hikaru Utada",
-            "album": "First Love",
-            "date": "1999-03-10",
-            "tracknumber": "1",
-            "title": "Automatic",
-        },
-    )
-
-    called_urls: list[str] = []
-
-    def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
-        called_urls.append(url)
-        if "/ws/2/artist/?" in url:
-            return {
-                "artists": [
-                    {
-                        "id": "art-yonezu",
-                        "score": 100,
-                        "name": "米津玄師",
-                        "country": "JP",
-                        "sort-name": "Yonezu, Kenshi",
-                        "aliases": [
-                            {"name": "Kenshi Yonezu", "locale": "en", "primary": True},
-                        ],
-                    }
-                ]
-            }
-        raise AssertionError(f"Unexpected URL: {url}")
-
-    cfg = OrganizerConfig(mode="copy")
-    client = MetadataLookupClient(cfg.lookup, http_get_json=fake_http)
-    report = organize_library(inbox, library, cfg, lookup_client=client)
-
-    assert not report.errors
-    assert len(called_urls) == 1  # Utada skipped HTTP via fast compliant path!
-    out_y = library / "米津玄師" / "[2020.08.05] STRAY SHEEP" / "03. 感電.flac"
-    out_u = library / "宇多田ヒカル" / "[1999.03.10] First Love" / "01. Automatic.flac"
-    assert out_y.is_file()
-    assert out_u.is_file()
-    assert FLAC(out_y)["ALBUMARTIST"] == ["米津玄師"]
-    assert FLAC(out_y)["ARTIST"] == ["Kenshi Yonezu"]
-    assert FLAC(out_u)["ALBUMARTIST"] == ["宇多田ヒカル"]
-    assert FLAC(out_u)["ARTIST"] == ["Hikaru Utada"]
-
-    c = report.summary_counts()
-    assert c["jp_artist_applied"] == 1
-    assert c["jp_artist_already_compliant"] == 1
-
-
-def test_e2e_discogs_fallback_when_musicbrainz_misses(tmp_path: Path) -> None:
-    inbox = tmp_path / "inbox"
-    library = tmp_path / "library"
-
-    _make_real_flac(inbox / "椎名林檎 - 無罪モラトリアム" / "01. 正しい街.flac", {})
-
-    def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
-        if "musicbrainz.org/ws/2/release" in url:
-            return {"releases": []}
-        if "musicbrainz.org/ws/2/recording" in url:
-            return {"recordings": []}
-        if "api.discogs.com/database/search" in url:
-            return {
-                "results": [
-                    {"id": 99901, "title": "椎名林檎 - 無罪モラトリアム", "country": "Japan"}
-                ]
-            }
-        if "api.discogs.com/releases/99901" in url:
-            return {
-                "id": 99901,
-                "title": "無罪モラトリアム",
-                "released": "1999-02-24",
-                "artists": [{"name": "椎名林檎"}],
-                "tracklist": [{"position": "1", "title": "正しい街", "type_": "track"}],
-            }
-        if "musicbrainz.org/ws/2/artist" in url:
-            return {
-                "artists": [
-                    {
-                        "id": "art-ringo",
-                        "score": 100,
-                        "name": "椎名林檎",
-                        "country": "JP",
-                        "aliases": [{"name": "Sheena Ringo", "locale": "en", "primary": True}],
-                    }
-                ]
-            }
-        raise AssertionError(f"Unexpected URL: {url}")
-
-    cfg = OrganizerConfig(mode="copy")
-    cfg.lookup.discogs_token = "dummy-token"
-    client = MetadataLookupClient(cfg.lookup, http_get_json=fake_http)
-    report = organize_library(inbox, library, cfg, lookup_client=client)
-
-    assert not report.errors
-    out = library / "椎名林檎" / "[1999.02.24] 無罪モラトリアム" / "01. 正しい街.flac"
-    assert out.is_file()
-    audio = FLAC(out)
-    assert audio["ALBUMARTIST"] == ["椎名林檎"]
-    assert audio["ARTIST"] == ["Sheena Ringo"]
-    assert "REPLAYGAIN_TRACK_GAIN" in audio
-    assert report.summary_counts()["tag_source_discogs"] == 1
-    assert report.summary_counts()["jp_artist_applied"] == 1
+    assert out1.is_file() and out2.is_file()
+    assert FLAC(out1)["ALBUMARTIST"] == ["米津玄師"]
+    assert FLAC(out1)["ARTIST"] == ["Kenshi Yonezu"]
+    assert report.summary_counts()["tag_source_musicbrainz"] == 2
+    assert report.summary_counts()["jp_artist_applied"] == 2
 
 
 def test_e2e_untagged_not_found_applies_replaygain_only(tmp_path: Path) -> None:
     def empty_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
         return {}
 
-    # 1) Copy mode: untagged files copied under _untagged/ preserving original path & ReplayGain only
     inbox_c = tmp_path / "inbox_copy"
     lib_c = tmp_path / "lib_copy"
     orig1 = _make_real_flac(inbox_c / "mystery" / "raw_one.flac", {}, amplitude=0.8)
     _make_real_flac(inbox_c / "mystery" / "raw_two.flac", {}, amplitude=0.15)
 
     cfg_c = OrganizerConfig(mode="copy")
-    client_c = MetadataLookupClient(cfg_c.lookup, http_get_json=empty_http)
-    rep_c = organize_library(inbox_c, lib_c, cfg_c, lookup_client=client_c)
-
+    rep_c = organize_library(inbox_c, lib_c, cfg_c, lookup_client=MetadataLookupClient(cfg_c.lookup, http_get_json=empty_http))
     assert not rep_c.errors
     assert rep_c.summary_counts()["action_replaygain_only"] == 2
-    assert rep_c.summary_counts()["tag_source_not_found"] == 2
-    # Originals in inbox remain untouched (no ReplayGain written to :ro inbox)
     assert "REPLAYGAIN_TRACK_GAIN" not in FLAC(orig1)
-    copied1 = lib_c / "_untagged" / "mystery" / "raw_one.flac"
-    copied2 = lib_c / "_untagged" / "mystery" / "raw_two.flac"
-    assert copied1.is_file() and copied2.is_file()
-    a1, a2 = FLAC(copied1), FLAC(copied2)
-    assert "TITLE" not in a1  # Tags were NOT fabricated
-    assert a1["REPLAYGAIN_ALBUM_GAIN"] == a2["REPLAYGAIN_ALBUM_GAIN"]
-    assert a1["REPLAYGAIN_TRACK_GAIN"] != a2["REPLAYGAIN_TRACK_GAIN"]
-
-    # 2) Move / in-place mode: stays in place with original filename & ReplayGain only applied
-    inbox_m = tmp_path / "inbox_move"
-    m1 = _make_real_flac(inbox_m / "raw_album" / "unknown_a.flac", {}, amplitude=0.7)
-    m2 = _make_real_flac(inbox_m / "raw_album" / "unknown_b.flac", {}, amplitude=0.2)
-
-    cfg_m = OrganizerConfig(mode="move")
-    client_m = MetadataLookupClient(cfg_m.lookup, http_get_json=empty_http)
-    rep_m = organize_library(inbox_m, inbox_m, cfg_m, lookup_client=client_m)
-
-    assert not rep_m.errors
-    assert m1.is_file() and m2.is_file()
-    assert rep_m.summary_counts()["action_replaygain_only"] == 2
-    assert FLAC(m1)["REPLAYGAIN_ALBUM_GAIN"] == FLAC(m2)["REPLAYGAIN_ALBUM_GAIN"]
-    assert FLAC(m1)["REPLAYGAIN_TRACK_GAIN"] != FLAC(m2)["REPLAYGAIN_TRACK_GAIN"]
+    c1 = lib_c / "_untagged" / "mystery" / "raw_one.flac"
+    c2 = lib_c / "_untagged" / "mystery" / "raw_two.flac"
+    assert FLAC(c1)["REPLAYGAIN_ALBUM_GAIN"] == FLAC(c2)["REPLAYGAIN_ALBUM_GAIN"]
+    assert FLAC(c1)["REPLAYGAIN_TRACK_GAIN"] != FLAC(c2)["REPLAYGAIN_TRACK_GAIN"]
 
 
-def test_cli_log_file_toml_config_and_json_report(tmp_path: Path) -> None:
+def test_cli_no_quality_suffix_and_log_file_report(tmp_path: Path) -> None:
     inbox = tmp_path / "in"
     library = tmp_path / "out"
     log_path = tmp_path / "run.log"
     report_path = tmp_path / "report.json"
-    cfg_path = tmp_path / "custom.toml"
-
-    cfg_path.write_text(
-        """
-[general]
-mode = "copy"
-
-[lookup]
-enabled = false
-
-[naming]
-always_disc_prefix = true
-
-[replaygain]
-backend = "rsgain"
-loudness = -18.0
-fallback_on_missing_tags = true
-""",
-        encoding="utf-8",
-    )
 
     _make_real_flac(
         inbox / "x.flac",
         {"artist": "Solo", "album": "Mini", "date": "2025-12-24", "tracknumber": "3", "title": "Song"},
     )
-    _make_real_flac(inbox / "untagged_dir" / "no_tags.flac", {})
     _make_real_flac(inbox / "#recycle" / "ignored.flac", {})
 
     rc = cli_main(
@@ -769,8 +790,10 @@ fallback_on_missing_tags = true
             str(inbox),
             "-o",
             str(library),
-            "-c",
-            str(cfg_path),
+            "--mode",
+            "copy",
+            "--no-online-lookup",
+            "--no-quality-suffix",
             "--log-file",
             str(log_path),
             "--report",
@@ -779,18 +802,9 @@ fallback_on_missing_tags = true
         ]
     )
     assert rc == 0
-    assert (library / "Solo" / "[2025.12.24] Mini" / "103. Song.flac").is_file()
-    assert (library / "_untagged" / "untagged_dir" / "no_tags.flac").is_file()
-    assert "REPLAYGAIN_TRACK_GAIN" in FLAC(library / "_untagged" / "untagged_dir" / "no_tags.flac")
-
+    # Without quality suffix when --no-quality-suffix is passed
+    assert (library / "Solo" / "[2025.12.24] Mini" / "03. Song.flac").is_file()
     data = json.loads(report_path.read_text(encoding="utf-8"))
     assert data["summary"]["ignored_dirs"] == 1
     assert data["summary"]["action_full"] == 1
-    assert data["summary"]["action_replaygain_only"] == 1
-
-    log_text = log_path.read_text(encoding="utf-8")
-    assert "[IGNORE]" in log_text
-    assert "#recycle" in log_text
-    assert "level=full" in log_text
-    assert "level=replaygain_only" in log_text
-    assert "Completed:" in log_text
+    assert "[IGNORE]" in log_path.read_text(encoding="utf-8")

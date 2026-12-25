@@ -24,10 +24,14 @@ logger = logging.getLogger("flac_organizer.lookup")
 
 HttpGetJsonFn = Callable[[str, dict[str, str], float], dict[str, Any]]
 
-# Noise tokens commonly appended to downloaded album folders / filenames
+# Noise tokens & quality/codec badges commonly appended to album folders / filenames
 _NOISE_BRACKET_RE = re.compile(
-    r"\s*[\[(]\s*(?:FLAC|ALAC|WAV|MP3|WEB|CD|Hi-?Res|Lossless|24\s*bit[^)\]]*|16\s*bit[^)\]]*|"
-    r"44\.1\s*kHz|48\s*kHz|96\s*kHz|192\s*kHz|320k?)\s*[\])]",
+    r"\s*[\[(]\s*(?:FLAC|ALAC|WAV|MP3|AAC|OGG|OPUS|WEB|CD|SACD|Hi-?Res|Lossless|"
+    r"\d+\s*Bit\s*[-_/]\s*\d+(?:\.\d+)?\s*kHz|"
+    r"24\s*bit[^)\]]*|16\s*bit[^)\]]*|"
+    r"44\.1\s*kHz|48\s*kHz|88\.2\s*kHz|96\s*kHz|176\.4\s*kHz|192\s*kHz|"
+    r"DSD\s*\d+|"
+    r"\d{2,3}\s*k(?:bps)?)\s*[\])]",
     re.IGNORECASE,
 )
 _DISC_DIR_RE = re.compile(r"^(?:cd|disc|disk)\s*0*(\d+)\b", re.IGNORECASE)
@@ -641,6 +645,61 @@ class MetadataLookupClient:
             )
 
         return results
+
+    def lookup_disc_image(self, hint: TrackHints) -> TrackLookupResult:
+        """Resolve album-level metadata (artist, album, date, disc) for an SACD .iso disc image."""
+        album_hint = hint.album or hint.title
+        artist_hint = hint.albumartist or hint.artist
+        if not album_hint:
+            return TrackLookupResult(
+                provider="not_found",
+                detail=f"no album hint for disc image (hints: {hint.summary()})",
+            )
+
+        for provider in self.cfg.providers:
+            if provider == "musicbrainz":
+                release = self._search_best_mb_release(
+                    album=album_hint,
+                    artist=artist_hint,
+                    date_hint=hint.date,
+                    expected_track_count=0,
+                )
+                if release is not None:
+                    rel_id = str(release.get("id") or "")
+                    rel_title = str(release.get("title") or "").strip()
+                    rel_date = str(release.get("date") or "").strip()
+                    rel_ac = release.get("artist-credit") or []
+                    rel_aa, rel_ar_en, jp_st, jp_dt = self._format_mb_artist_credit(rel_ac)
+                    tags: dict[str, list[str]] = {}
+                    if rel_title:
+                        tags["ALBUM"] = [rel_title]
+                    if rel_aa:
+                        tags["ALBUMARTIST"] = [rel_aa]
+                    if rel_ar_en:
+                        tags["ARTIST"] = [rel_ar_en]
+                    if rel_date:
+                        tags["DATE"] = [rel_date]
+                    media = release.get("media") or []
+                    if media:
+                        tags["DISCTOTAL"] = [str(len(media))]
+                    if hint.disc_num is not None:
+                        tags["DISCNUMBER"] = [str(hint.disc_num)]
+                    if rel_id:
+                        tags["MUSICBRAINZ_ALBUMID"] = [rel_id]
+                    if "ALBUM" in tags and ("ALBUMARTIST" in tags or "ARTIST" in tags):
+                        return TrackLookupResult(
+                            provider="musicbrainz",
+                            tags=tags,
+                            score=0.9,
+                            release_id=rel_id,
+                            detail=f"MusicBrainz release {rel_id} (disc image)",
+                            jp_artist_status=jp_st,
+                            jp_artist_detail=jp_dt,
+                        )
+        return TrackLookupResult(
+            provider="not_found",
+            detail=f"no disc image match across {','.join(self.cfg.providers)} (hints: {hint.summary()})",
+        )
 
     # --- MusicBrainz provider ---
 
