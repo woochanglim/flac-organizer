@@ -57,12 +57,16 @@ min_match_score = 0.65
 
 [naming]
 # 폴더 포맷: Artist / [YYYY.mm.dd] Album [품질/코덱] / 01. Title.<ext>
-# 멀티 디스크 앨범은 자동으로 101. Title.<ext>, 201. Title.<ext> 형식을 적용합니다.
+# 멀티 디스크:
+#   - 개별 트랙 파일에 디스크 번호(101. Title, 201. Title)가 들어가면 하위 폴더 없이 앨범 폴더에 통합
+#   - 파일명에 디스크 정보가 없거나(--no-disc-prefix / DISCNUMBER 누락 / 멀티 디스크 .iso) disc_prefix_in_filename=false이면
+#     앨범 폴더 하위에 DISC1, DISC2, ... 폴더 생성 (음질 표기는 상위 앨범 폴더에만 적용)
 date_separator = "."
+disc_prefix_in_filename = true
 # true로 설정하면 싱글 디스크도 101. Title.<ext> 형식을 강제합니다.
 always_disc_prefix = false
-# 앨범 폴더 끝에 음질·코덱 표기 자동 추가
-# 예: [16Bit-44.1kHz], [24Bit-96kHz], [24Bit-96kHz] [ALAC], [320K], [256K] [AAC], [192K] [OGG], [DSD64], [DSD128]
+# 앨범 폴더 끝에 음질·코덱 표기 자동 추가 (같은 앨범 내 혼재 시 최다 비율 표기 + (v))
+# 예: [16Bit-44.1kHz], [24Bit-96kHz] (v), [24Bit-96kHz] [ALAC], [320K], [256K] [AAC], [192K] [OGG], [DSD64]
 append_quality_suffix = true
 # 필수 태그 누락 시 Unknown으로 강제 이동하지 않고 ReplayGain만 반영하도록 false 유지 권장
 allow_unknown_metadata = false

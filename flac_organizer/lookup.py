@@ -26,7 +26,7 @@ HttpGetJsonFn = Callable[[str, dict[str, str], float], dict[str, Any]]
 
 # Noise tokens & quality/codec badges commonly appended to album folders / filenames
 _NOISE_BRACKET_RE = re.compile(
-    r"\s*[\[(]\s*(?:FLAC|ALAC|WAV|MP3|AAC|OGG|OPUS|WEB|CD|SACD|Hi-?Res|Lossless|"
+    r"\s*[\[(]\s*(?:FLAC|ALAC|WAV|MP3|AAC|OGG|OPUS|WEB|CD|SACD|Hi-?Res|Lossless|v|"
     r"\d+\s*Bit\s*[-_/]\s*\d+(?:\.\d+)?\s*kHz|"
     r"24\s*bit[^)\]]*|16\s*bit[^)\]]*|"
     r"44\.1\s*kHz|48\s*kHz|88\.2\s*kHz|96\s*kHz|176\.4\s*kHz|192\s*kHz|"

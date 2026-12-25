@@ -148,9 +148,10 @@ def format_disc_image_filename(
     is_multi_disc: bool,
     cfg: NamingConfig,
     ext: str = ".iso",
+    in_disc_subdir: bool = False,
 ) -> str:
-    """Format SACD ISO filename: `Album.iso` or `Album (Disc 1).iso`."""
-    if is_multi_disc and disc_num is not None and disc_num > 0:
+    """Format SACD ISO filename: `Album.iso` (or `Album (Disc 1).iso` when flat multi-disc)."""
+    if is_multi_disc and not in_disc_subdir and disc_num is not None and disc_num > 0:
         base = f"{album} (Disc {disc_num})"
     else:
         base = album
@@ -192,27 +193,47 @@ def build_relative_target(
     ext: str = ".flac",
     quality_suffix: str = "",
     is_disc_image: bool = False,
+    use_disc_prefix: bool | None = None,
+    use_disc_subdir: bool = False,
+    folder_disc_num: int | None = None,
 ) -> Path:
-    """Build relative target path `Artist/[YYYY.mm.dd] Album [Quality]/01. Title.<ext>`."""
+    """Build relative target path:
+    - Single-disc or flattened multi-disc (%disc%%track%. %title%):
+      Artist/[YYYY.mm.dd] Album [Quality]/01. Title.<ext> (or 101. Title.<ext>)
+    - Multi-disc without disc info in filename (or multi-disc .iso):
+      Artist/[YYYY.mm.dd] Album [Quality]/DISC1/01. Title.<ext> (quality only on parent album folder)
+    """
     artist_dir = sanitize_component(artist, cfg)
     album_dir = format_album_folder(album, date, cfg, quality_suffix=quality_suffix)
+    prefix_flag = is_multi_disc if use_disc_prefix is None else use_disc_prefix
+    effective_disc = (
+        disc_num
+        if (disc_num is not None and disc_num > 0)
+        else (folder_disc_num if (folder_disc_num is not None and folder_disc_num > 0) else 1)
+    )
+
     if is_disc_image:
         filename = format_disc_image_filename(
             album=album,
-            disc_num=disc_num,
+            disc_num=effective_disc,
             is_multi_disc=is_multi_disc,
             cfg=cfg,
             ext=ext,
+            in_disc_subdir=use_disc_subdir,
         )
     else:
         assert track_num is not None and title is not None
         filename = format_track_filename(
             track_num=track_num,
             title=title,
-            disc_num=disc_num,
-            is_multi_disc=is_multi_disc,
+            disc_num=effective_disc,
+            is_multi_disc=prefix_flag,
             cfg=cfg,
             max_track_num=max_track_num,
             ext=ext,
         )
+
+    if use_disc_subdir:
+        return Path(artist_dir) / album_dir / f"DISC{effective_disc}" / filename
+
     return Path(artist_dir) / album_dir / filename

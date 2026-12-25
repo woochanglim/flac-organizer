@@ -808,3 +808,156 @@ def test_cli_no_quality_suffix_and_log_file_report(tmp_path: Path) -> None:
     assert data["summary"]["ignored_dirs"] == 1
     assert data["summary"]["action_full"] == 1
     assert "[IGNORE]" in log_path.read_text(encoding="utf-8")
+
+
+def test_mixed_codec_and_quality_majority_with_v_suffix(tmp_path: Path) -> None:
+    # Unit checks for majority + (v)
+    assert (
+        format_album_quality_suffix(
+            [
+                AudioSpec("flac", ".flac", 24, 96000),
+                AudioSpec("flac", ".flac", 24, 96000),
+                AudioSpec("flac", ".flac", 16, 44100),
+            ]
+        )
+        == "[24Bit-96kHz] (v)"
+    )
+    assert (
+        format_album_quality_suffix(
+            [
+                AudioSpec("alac", ".m4a", 16, 44100),
+                AudioSpec("alac", ".m4a", 16, 44100),
+                AudioSpec("mp3", ".mp3", None, 44100, 320000),
+            ]
+        )
+        == "[16Bit-44.1kHz] [ALAC] (v)"
+    )
+    assert (
+        format_album_quality_suffix(
+            [
+                AudioSpec("mp3", ".mp3", None, 44100, 320000),
+                AudioSpec("mp3", ".mp3", None, 44100, 320000),
+                AudioSpec("mp3", ".mp3", None, 44100, 192000),
+            ]
+        )
+        == "[320K] (v)"
+    )
+
+    # E2E: same album folder has 2 tracks of 24Bit-96kHz FLAC + 1 bonus track of 320K MP3
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+    _make_real_flac(
+        inbox / "mixed_album" / "01.flac",
+        {"artist": "MixArt", "album": "Deluxe", "date": "2024-06-01", "tracknumber": "1", "title": "One"},
+        amplitude=0.7,
+        sample_rate=96000,
+        sample_width=3,
+    )
+    _make_real_flac(
+        inbox / "mixed_album" / "02.flac",
+        {"artist": "MixArt", "album": "Deluxe", "date": "2024-06-01", "tracknumber": "2", "title": "Two"},
+        amplitude=0.3,
+        sample_rate=96000,
+        sample_width=3,
+    )
+    _make_ffmpeg_audio(
+        inbox / "mixed_album" / "03.mp3",
+        ["-c:a", "libmp3lame", "-b:a", "320k"],
+        {"artist": "MixArt", "album": "Deluxe", "date": "2024-06-01", "tracknumber": "3", "title": "Bonus"},
+        amplitude=0.5,
+    )
+
+    report = organize_library(inbox, library, _offline_cfg(mode="copy"))
+    assert not report.errors
+    album_dir = library / "MixArt" / "[2024.06.01] Deluxe [24Bit-96kHz] (v)"
+    f1 = album_dir / "01. One.flac"
+    f2 = album_dir / "02. Two.flac"
+    f3 = album_dir / "03. Bonus.mp3"
+    assert f1.is_file() and f2.is_file() and f3.is_file()
+
+    # Unified ReplayGain across all 3 tracks (FLAC + MP3)
+    _, t1 = read_audio_info_and_tags(f1)
+    _, t3 = read_audio_info_and_tags(f3)
+    assert t1["REPLAYGAIN_ALBUM_GAIN"] == t3["REPLAYGAIN_ALBUM_GAIN"]
+
+
+def test_multidisc_conditional_disc_subdir_vs_flat(tmp_path: Path) -> None:
+    # Case 1: --no-disc-prefix (filename has NO disc info -> DISC1/, DISC2/ with quality on parent only)
+    in1 = tmp_path / "in_no_prefix"
+    out1 = tmp_path / "out_no_prefix"
+    _make_real_flac(
+        in1 / "Album" / "CD1" / "01.flac",
+        {
+            "artist": "Band",
+            "album": "Double",
+            "date": "2021-05-05",
+            "discnumber": "1/2",
+            "tracknumber": "1",
+            "title": "First",
+        },
+        amplitude=0.75,
+    )
+    _make_real_flac(
+        in1 / "Album" / "CD2" / "01.flac",
+        {
+            "artist": "Band",
+            "album": "Double",
+            "date": "2021-05-05",
+            "discnumber": "2/2",
+            "tracknumber": "1",
+            "title": "Second",
+        },
+        amplitude=0.2,
+    )
+    cfg1 = _offline_cfg(mode="copy")
+    cfg1.naming.disc_prefix_in_filename = False
+    rep1 = organize_library(in1, out1, cfg1)
+    assert not rep1.errors
+
+    parent1 = out1 / "Band" / "[2021.05.05] Double [16Bit-44.1kHz]"
+    d1_f = parent1 / "DISC1" / "01. First.flac"
+    d2_f = parent1 / "DISC2" / "01. Second.flac"
+    assert d1_f.is_file() and d2_f.is_file()
+    # Unified Album Gain across DISC1 and DISC2!
+    assert FLAC(d1_f)["REPLAYGAIN_ALBUM_GAIN"] == FLAC(d2_f)["REPLAYGAIN_ALBUM_GAIN"]
+    assert FLAC(d1_f)["REPLAYGAIN_TRACK_GAIN"] != FLAC(d2_f)["REPLAYGAIN_TRACK_GAIN"]
+
+    # Case 2: CD1/ and CD2/ subfolders with NO DISCNUMBER tag -> DISC1/01. Title, DISC2/01. Title (no collision!)
+    in2 = tmp_path / "in_no_disc_tag"
+    out2 = tmp_path / "out_no_disc_tag"
+    _make_real_flac(
+        in2 / "Live" / "CD1" / "01.flac",
+        {"artist": "Band", "album": "Live", "date": "2022-01-01", "tracknumber": "1", "title": "Opening"},
+        sample_rate=96000,
+        sample_width=3,
+    )
+    _make_real_flac(
+        in2 / "Live" / "CD2" / "01.flac",
+        {"artist": "Band", "album": "Live", "date": "2022-01-01", "tracknumber": "1", "title": "Encore"},
+        sample_rate=44100,
+        sample_width=2,
+    )
+    rep2 = organize_library(in2, out2, _offline_cfg(mode="copy"))
+    assert not rep2.errors
+    # Mixed quality (1x 24Bit-96kHz + 1x 16Bit-44.1kHz -> tie-break prefers higher quality + (v)) on parent ONLY!
+    parent2 = out2 / "Band" / "[2022.01.01] Live [24Bit-96kHz] (v)"
+    assert (parent2 / "DISC1" / "01. Opening.flac").is_file()
+    assert (parent2 / "DISC2" / "01. Encore.flac").is_file()
+
+    # Case 3: Multi-disc SACD .iso -> DISC1/Album.iso, DISC2/Album.iso (quality [DSD64] on parent ONLY)
+    in3 = tmp_path / "in_sacd_multi"
+    out3 = tmp_path / "out_sacd_multi"
+    _make_real_sacd_iso(in3 / "box" / "d1.iso", "Symphony", "Orchestra", 2018, 3, 15, disc_num=1, disc_total=2)
+    _make_real_sacd_iso(in3 / "box" / "d2.iso", "Symphony", "Orchestra", 2018, 3, 15, disc_num=2, disc_total=2)
+    rep3 = organize_library(in3, out3, _offline_cfg(mode="copy"))
+    assert not rep3.errors
+    parent3 = out3 / "Orchestra" / "[2018.03.15] Symphony [DSD64]"
+    assert (parent3 / "DISC1" / "Symphony.iso").is_file()
+    assert (parent3 / "DISC2" / "Symphony.iso").is_file()
+
+    # Idempotent re-run on DISC1/DISC2 output preserves structure & skips ReplayGain
+    rerun1 = organize_library(out1, out1, cfg1)
+    assert not rerun1.errors
+    assert all(t.status == "unchanged" for t in rerun1.tracks)
+    assert all(r.status == "skipped" for r in rerun1.replaygain)
+

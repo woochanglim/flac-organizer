@@ -88,8 +88,11 @@ class NamingConfig:
     # Target structure: Artist / [YYYY.mm.dd] Album [Quality] / 01. Title.<ext>
     # Multi-disc tracks: 101. Title.<ext>, 201. Title.<ext>
     date_separator: str = "."
+    # Put disc prefix in multi-disc track filenames (101. Title.flac) and flatten into album folder.
+    # If False, omit disc prefix (01. Title.flac) and place tracks in DISC1/, DISC2/ subfolders.
+    disc_prefix_in_filename: bool = True
     always_disc_prefix: bool = False
-    # Append format/quality badge to album folder (e.g. [24Bit-96kHz], [16Bit-44.1kHz] [ALAC], [320K], [DSD64])
+    # Append format/quality badge to album folder (e.g. [24Bit-96kHz], [16Bit-44.1kHz] [ALAC], [320K], [DSD64], (v))
     append_quality_suffix: bool = True
     # If True, fall back to "Unknown Artist" / "Unknown Album" instead of ReplayGain-only fallback
     allow_unknown_metadata: bool = False
@@ -112,7 +115,7 @@ class LookupConfig:
     normalize_japanese_artist: bool = True
     # Optional Discogs Personal Access Token (falls back to DISCOGS_TOKEN env var)
     discogs_token: str | None = None
-    user_agent: str = "flac-organizer/1.2.0 (https://github.com/woochanglim/flac-organizer)"
+    user_agent: str = "flac-organizer/1.3.0 (https://github.com/woochanglim/flac-organizer)"
     timeout_seconds: float = 10.0
     rate_limit_seconds: float = 1.1
     max_retries: int = 2

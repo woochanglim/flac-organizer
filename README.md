@@ -10,8 +10,10 @@
 
 ### 2. 폴더 및 파일명 포맷 통일 (멀티 포맷 지원 & 음질/코덱 자동 표기)
 - **싱글 디스크**: `Artist / [YYYY.mm.dd] Album [음질/코덱] / 01. Title.<ext>`
-- **멀티 디스크**: `Artist / [YYYY.mm.dd] Album [음질/코덱] / 101. Title.<ext>`, `201. Title.<ext>`
-  - 앨범 내 `DISCTOTAL > 1`, `DISCNUMBER >= 2`, 또는 2개 이상 디스크가 감지되면 자동 적용 (`CD1/`, `CD2/` 자동 통합).
+- **멀티 디스크**:
+  - **파일명에 `%disc%%track%. %title%` (`101. Title`, `201. Title`)이 적용되는 개별 트랙**: 하위 폴더 없이 앨범 폴더 안에 통합 (`Artist / [YYYY.mm.dd] Album [음질/코덱] / 101. Title.<ext>`)
+  - **파일명에 디스크 정보가 없는 경우** (`--no-disc-prefix`, `DISCNUMBER` 태그 누락된 `CD1`/`CD2` 파일, 또는 멀티 디스크 SACD `.iso`): 앨범 폴더 하위에 `DISC1`, `DISC2`, ... 폴더로 정리 (`Artist / [YYYY.mm.dd] Album [음질/코덱] / DISC1 / 01. Title.<ext>`)
+  - **음질 표기는 항상 상위 앨범 폴더명에만 적용**되며 `DISC1`/`DISC2` 하위 폴더에는 붙이지 않습니다.
 - **포맷별 앨범 폴더 끝 자동 표기** (`--no-quality-suffix`로 비활성화 가능):
   - **FLAC** (`.flac`): `[16Bit-44.1kHz]`, `[24Bit-96kHz]`, `[24Bit-192kHz]`
   - **ALAC** (`.m4a` ALAC): `[16Bit-44.1kHz] [ALAC]`, `[24Bit-96kHz] [ALAC]`
@@ -19,6 +21,7 @@
   - **AAC** (`.m4a` AAC, `.aac`): `[256K] [AAC]`, `[320K] [AAC]`
   - **OGG** (`.ogg`, `.oga`): `[320K] [OGG]`, `[192K] [OGG]`
   - **DSD** (`.dsf`, `.dff`, SACD `.iso`): `[DSD64]`, `[DSD128]`, `[DSD256]` (일반 데이터 `.iso`는 `SACDMTOC` 시그니처 검사로 자동 제외)
+  - **같은 앨범 내 코덱·음질 혼재 시**: 가장 많은 비율을 차지하는 코덱·음질로 표기하고 맨 끝에 `(v)` 추가 (예: `[24Bit-96kHz] (v)`, `[16Bit-44.1kHz] [ALAC] (v)`)
 - **날짜 부분 표기**: `YYYY-MM-DD` → `[YYYY.MM.DD] Album`, `YYYY-MM` → `[YYYY.MM] Album`, `YYYY` → `[YYYY] Album`, 없음 → `Album`.
 - **동반 파일(Sidecar)**: `.lrc`/`.srt`/`.vtt` 가사는 바뀐 파일명에 맞춰 리네임, 커버 이미지/`.cue`/`.log`는 앨범 폴더로 동반 복사·이동.
 

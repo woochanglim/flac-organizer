@@ -124,6 +124,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Always prefix disc number (101., 102., ...) even for single-disc albums.",
     )
     naming_group.add_argument(
+        "--no-disc-prefix",
+        action="store_true",
+        help="Omit disc prefix in multi-disc filenames (01. Title) and place tracks under DISC1/, DISC2/ subfolders.",
+    )
+    naming_group.add_argument(
         "--no-quality-suffix",
         action="store_true",
         help="Do not append format/quality badges ([16Bit-44.1kHz], [ALAC], [320K], [DSD64], etc.) to album folders.",
@@ -359,6 +364,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.always_disc_prefix:
         cfg.naming.always_disc_prefix = True
+    if args.no_disc_prefix:
+        cfg.naming.disc_prefix_in_filename = False
     if args.no_quality_suffix:
         cfg.naming.append_quality_suffix = False
     if args.sanitize_style is not None:

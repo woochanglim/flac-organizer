@@ -33,7 +33,32 @@ from .tags import ParsedDate, TagDiff, clean_string, extract_first, normalize_ta
 
 logger = logging.getLogger("flac_organizer")
 
-_DISC_SUBDIR_RE = re.compile(r"^(?:cd|disc|disk)\s*0*\d+\b", re.IGNORECASE)
+_DISC_SUBDIR_RE = re.compile(r"^(?:cd|disc|disk)\s*0*(\d+)\b", re.IGNORECASE)
+
+
+def _extract_folder_disc_num(src: Path, input_dir: Path) -> int | None:
+    """Return disc number if src's immediate parent is named CD1/DISC2/Disk 01, else None."""
+    parent = src.parent
+    if parent == input_dir:
+        return None
+    m = _DISC_SUBDIR_RE.match(parent.name.strip())
+    return int(m.group(1)) if m else None
+
+
+def _collect_album_audio_files(album_dir: Path, ignore_dirs: list[str]) -> list[Path]:
+    """Collect all supported audio files in album_dir and any DISC* subdirectories."""
+    collected: list[Path] = []
+    if not album_dir.is_dir():
+        return collected
+    for entry in sorted(album_dir.iterdir()):
+        if entry.is_file() and entry.suffix.lower() in SUPPORTED_AUDIO_EXTS:
+            collected.append(entry)
+        elif entry.is_dir() and not _is_ignored_dir(entry.name, ignore_dirs):
+            if _DISC_SUBDIR_RE.match(entry.name.strip()):
+                for sub in sorted(entry.iterdir()):
+                    if sub.is_file() and sub.suffix.lower() in SUPPORTED_AUDIO_EXTS:
+                        collected.append(sub)
+    return collected
 
 TRACK_SIDECAR_EXTS = frozenset({".lrc", ".srt", ".vtt"})
 ALBUM_SIDECAR_EXTS = frozenset(
@@ -205,7 +230,8 @@ class _ScannedTrack:
     original_raw_tags: dict[str, list[str]]
     working_tags: dict[str, list[str]]
     album_key: tuple[Path, str]
-    release_key: tuple[Path, str]
+    release_root: Path
+    folder_disc_num: int | None = None
     tag_source: str = "existing"
     lookup_detail: str = ""
     jp_artist_status: str = "not_applicable"
@@ -225,13 +251,16 @@ class _PreparedTrack:
     track_num: int | None
     disc_num: int | None
     disc_total: int | None
+    folder_disc_num: int | None
     title: str | None
     artist_dir: str
-    album_dir_name: str
-    tag_source: str
-    lookup_detail: str
-    jp_artist_status: str
-    jp_artist_detail: str
+    base_album_dir_name: str
+    release_root: Path
+    album_dir_name: str = ""
+    tag_source: str = "existing"
+    lookup_detail: str = ""
+    jp_artist_status: str = "not_applicable"
+    jp_artist_detail: str = ""
 
 
 def _is_ignored_dir(dirname: str, ignore_dirs: list[str]) -> bool:
@@ -497,7 +526,6 @@ def organize_library(
         upper = {k.upper(): v for k, v in raw_tags.items()}
         album_raw = extract_first(upper, "ALBUM") or ""
         album_key = (src.parent, clean_string(album_raw, cfg.tags).lower())
-        release_key = (_release_root_dir(src, input_dir), spec.codec)
         scanned.append(
             _ScannedTrack(
                 source=src,
@@ -505,19 +533,10 @@ def organize_library(
                 original_raw_tags=raw_tags,
                 working_tags=dict(upper),
                 album_key=album_key,
-                release_key=release_key,
+                release_root=_release_root_dir(src, input_dir),
+                folder_disc_num=_extract_folder_disc_num(src, input_dir),
             )
         )
-
-    # Compute album-level quality/codec suffix per logical release folder + codec
-    specs_by_release: dict[tuple[Path, str], list[AudioSpec]] = defaultdict(list)
-    for item in scanned:
-        specs_by_release[item.release_key].append(item.spec)
-
-    quality_suffix_by_release: dict[tuple[Path, str], str] = {
-        rkey: format_album_quality_suffix(specs) if cfg.naming.append_quality_suffix else ""
-        for rkey, specs in specs_by_release.items()
-    }
 
     # 2. Online metadata lookup for files with missing core tags
     if client is not None:
@@ -591,7 +610,10 @@ def organize_library(
     inferred_aa = _infer_group_albumartists(scanned, cfg)
 
     # 4. Apply Japanese artist rule + normalize tags
-    prepared_by_album: dict[tuple[str, str], list[_PreparedTrack]] = defaultdict(list)
+    # Group first by (release_root, artist_dir, base_album_dir_name) so mixed codecs/qualities
+    # inside the same album release stay together and receive '<dominant> (v)', while distinct
+    # release folders (e.g., CD rip vs Hi-Res rip) remain separated without collision.
+    prepared_by_release_album: dict[tuple[Path, str, str], list[_PreparedTrack]] = defaultdict(list)
     rg_only_tracks: list[TrackPlan] = []
 
     for item in scanned:
@@ -625,10 +647,12 @@ def organize_library(
         artist, album, date, track_num, disc_num, disc_total, title = extract_naming_fields(
             norm_tags, cfg.naming
         )
-        q_suffix = quality_suffix_by_release.get(item.release_key, "")
 
         missing = _missing_core_tags(norm_tags, cfg, is_disc_image=item.spec.is_disc_image)
         if missing:
+            q_single = (
+                format_album_quality_suffix([item.spec]) if cfg.naming.append_quality_suffix else ""
+            )
             reason = f"Missing required tag(s): {', '.join(missing)}"
             if item.tag_source == "existing":
                 item.tag_source = "not_found"
@@ -662,7 +686,7 @@ def organize_library(
                         normalized_tags=item.original_raw_tags,
                         tag_diffs=[],
                         codec=item.spec.codec,
-                        quality_suffix=q_suffix,
+                        quality_suffix=q_single,
                         is_tag_writable=item.spec.is_tag_writable,
                         is_disc_image=item.spec.is_disc_image,
                         status="planned",
@@ -689,7 +713,7 @@ def organize_library(
                         normalized_tags=norm_tags,
                         tag_diffs=diffs,
                         codec=item.spec.codec,
-                        quality_suffix=q_suffix,
+                        quality_suffix=q_single,
                         is_tag_writable=item.spec.is_tag_writable,
                         is_disc_image=item.spec.is_disc_image,
                         status="skipped",
@@ -706,12 +730,12 @@ def organize_library(
 
         assert artist is not None and album is not None
         artist_dir = sanitize_component(artist, cfg.naming)
-        album_dir_name = format_album_folder(album, date, cfg.naming, quality_suffix=q_suffix)
-        prepared_by_album[(artist_dir, album_dir_name)].append(
+        base_album_dir_name = format_album_folder(album, date, cfg.naming, quality_suffix="")
+        prepared_by_release_album[(item.release_root, artist_dir, base_album_dir_name)].append(
             _PreparedTrack(
                 source=item.source,
                 spec=item.spec,
-                quality_suffix=q_suffix,
+                quality_suffix="",
                 normalized_tags=norm_tags,
                 tag_diffs=diffs,
                 artist=artist,
@@ -720,9 +744,11 @@ def organize_library(
                 track_num=track_num,
                 disc_num=disc_num,
                 disc_total=disc_total,
+                folder_disc_num=item.folder_disc_num,
                 title=title,
                 artist_dir=artist_dir,
-                album_dir_name=album_dir_name,
+                base_album_dir_name=base_album_dir_name,
+                release_root=item.release_root,
                 tag_source=item.tag_source,
                 lookup_detail=item.lookup_detail,
                 jp_artist_status=item.jp_artist_status,
@@ -730,18 +756,53 @@ def organize_library(
             )
         )
 
-    # 5. Determine multi-disc status per album and build TrackPlans
+    # Compute majority quality/codec suffix (with '(v)' when mixed) per release album,
+    # then merge by final target (artist_dir, album_dir_name) for multi-disc resolution.
+    prepared_by_album: dict[tuple[str, str], list[_PreparedTrack]] = defaultdict(list)
+    for (_, artist_dir, _), rel_items in sorted(prepared_by_release_album.items()):
+        q_suffix = (
+            format_album_quality_suffix([t.spec for t in rel_items])
+            if cfg.naming.append_quality_suffix
+            else ""
+        )
+        for t in rel_items:
+            t.quality_suffix = q_suffix
+            t.album_dir_name = format_album_folder(
+                t.album, t.date, cfg.naming, quality_suffix=q_suffix
+            )
+            prepared_by_album[(artist_dir, t.album_dir_name)].append(t)
+
+    # 5. Determine multi-disc status & DISC1/DISC2 vs flat placement per album
     planned_tracks: list[TrackPlan] = []
     for (artist_dir, album_dir_name), items in sorted(prepared_by_album.items()):
-        disc_nums = {t.disc_num for t in items if t.disc_num is not None}
+        effective_disc_nums = {
+            (t.disc_num or t.folder_disc_num)
+            for t in items
+            if (t.disc_num or t.folder_disc_num) is not None
+        }
         has_disc_total_gt1 = any(t.disc_total is not None and t.disc_total > 1 for t in items)
-        has_disc_num_gt1 = any(t.disc_num is not None and t.disc_num > 1 for t in items)
-        is_multi_disc = (
-            cfg.naming.always_disc_prefix
-            or has_disc_total_gt1
-            or has_disc_num_gt1
-            or len(disc_nums) > 1
+        has_disc_num_gt1 = any(
+            (t.disc_num or t.folder_disc_num or 0) > 1 for t in items
         )
+        is_multi_disc = has_disc_total_gt1 or has_disc_num_gt1 or len(effective_disc_nums) > 1
+
+        # Flatten multi-disc into the parent album folder ONLY when all files are individual
+        # tracks and carry %disc%%track%. %title% (e.g. 101. Title, 201. Title) in their filenames.
+        # Otherwise (e.g., --no-disc-prefix, missing DISCNUMBER tags on CD1/CD2 tracks, or multi-disc .iso),
+        # organize under DISC1/, DISC2/ subfolders while keeping quality suffix on parent album folder only.
+        all_tracks_have_disc_filename = (
+            not any(t.spec.is_disc_image for t in items)
+            and cfg.naming.disc_prefix_in_filename
+            and all(
+                t.disc_num is not None and t.disc_num > 0 and t.track_num is not None
+                for t in items
+            )
+        )
+        use_disc_subdir = is_multi_disc and not all_tracks_have_disc_filename
+        use_disc_prefix = (
+            (is_multi_disc and all_tracks_have_disc_filename) or cfg.naming.always_disc_prefix
+        )
+
         valid_track_nums = [t.track_num for t in items if t.track_num is not None]
         max_track_num = max(valid_track_nums) if valid_track_nums else 99
         album_dir = output_dir / artist_dir / album_dir_name
@@ -760,6 +821,9 @@ def organize_library(
                 ext=t.spec.ext,
                 quality_suffix=t.quality_suffix,
                 is_disc_image=t.spec.is_disc_image,
+                use_disc_prefix=use_disc_prefix,
+                use_disc_subdir=use_disc_subdir,
+                folder_disc_num=t.folder_disc_num,
             )
             dst = output_dir / rel_path
             planned_tracks.append(
@@ -922,18 +986,14 @@ def organize_library(
             report.errors.append(f"Failed sidecar {sc.source}: {exc}")
             logger.error("[ERROR] Failed sidecar %s: %s", sc.source, exc)
 
-    # 11. Apply ReplayGain per target album directory (Track + Album Gain)
+    # 11. Apply ReplayGain per target album directory (including DISC1/DISC2 subfolders)
     if cfg.replaygain.enabled and rg_backend is not None:
         for album_dir, entries in sorted(touched_albums.items()):
             track_paths = [p for p, _ in entries]
             track_plans = [pl for _, pl in entries]
 
             if not cfg.dry_run and album_dir.is_dir():
-                album_audio = sorted(
-                    p
-                    for p in album_dir.iterdir()
-                    if p.is_file() and p.suffix.lower() in SUPPORTED_AUDIO_EXTS
-                )
+                album_audio = _collect_album_audio_files(album_dir, cfg.ignore_dirs)
             else:
                 album_audio = sorted(track_paths)
 

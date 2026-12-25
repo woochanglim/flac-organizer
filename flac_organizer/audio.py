@@ -98,60 +98,86 @@ def format_dsd_label(sample_rate: int | None) -> str:
     return f"DSD{max(64, round(mult_44))}"
 
 
+_CODEC_PRIORITY = {
+    "dsd": 6,
+    "flac": 5,
+    "alac": 4,
+    "ogg": 3,
+    "aac": 2,
+    "mp3": 1,
+}
+
+
+def format_track_quality_badge(spec: AudioSpec) -> str:
+    """Build the quality/codec badge for a single audio track."""
+    if spec.codec in ("flac", "alac"):
+        bits = spec.bits_per_sample or 16
+        sr = spec.sample_rate or 44100
+        base = f"[{bits}Bit-{format_sample_rate_khz(sr)}]"
+        return f"{base} [ALAC]" if spec.codec == "alac" else base
+
+    if spec.codec in ("mp3", "aac", "ogg"):
+        rate_badge = f"[{format_bitrate_k(spec.bitrate)}]" if (spec.bitrate and spec.bitrate > 0) else ""
+        if spec.codec == "mp3":
+            return rate_badge
+        codec_badge = f"[{spec.codec.upper()}]"
+        return f"{rate_badge} {codec_badge}".strip()
+
+    if spec.codec == "dsd":
+        return f"[{format_dsd_label(spec.sample_rate)}]"
+
+    return ""
+
+
+def _spec_tiebreak_key(spec: AudioSpec) -> tuple[int, int, int, int]:
+    """Tie-break preference when two codec/quality groups have equal track counts."""
+    return (
+        _CODEC_PRIORITY.get(spec.codec, 0),
+        spec.bits_per_sample or 0,
+        spec.sample_rate or 0,
+        spec.bitrate or 0,
+    )
+
+
 def format_album_quality_suffix(specs: list[AudioSpec]) -> str:
     """Build the album folder suffix badge(s) for a group of tracks.
 
+    If tracks within the same album have mixed codecs or audio qualities, selects
+    the majority (highest-proportion) codec/quality badge and appends '(v)'.
+
     Examples:
-    - FLAC: '[16Bit-44.1kHz]', '[24Bit-96kHz]'
-    - ALAC: '[16Bit-44.1kHz] [ALAC]', '[24Bit-96kHz] [ALAC]'
-    - MP3 : '[320K]', '[192K]'
-    - AAC : '[256K] [AAC]'
-    - OGG : '[320K] [OGG]'
-    - DSD : '[DSD64]', '[DSD128]'
+    - Homogeneous FLAC   : '[16Bit-44.1kHz]', '[24Bit-96kHz]'
+    - Homogeneous ALAC   : '[16Bit-44.1kHz] [ALAC]', '[24Bit-96kHz] [ALAC]'
+    - Homogeneous MP3    : '[320K]', '[192K]'
+    - Homogeneous AAC    : '[256K] [AAC]'
+    - Homogeneous OGG    : '[320K] [OGG]'
+    - Homogeneous DSD    : '[DSD64]', '[DSD128]'
+    - Mixed quality/codec: '[24Bit-96kHz] (v)', '[16Bit-44.1kHz] [ALAC] (v)', '[320K] (v)'
     """
     if not specs:
         return ""
 
-    # Determine dominant codec in this album group
-    codec_counts = Counter(s.codec for s in specs)
-    dominant_codec = codec_counts.most_common(1)[0][0]
-    matching = [s for s in specs if s.codec == dominant_codec]
+    badge_counts: Counter[str] = Counter()
+    badge_best_spec: dict[str, tuple[int, int, int, int]] = {}
 
-    if dominant_codec in ("flac", "alac"):
-        pairs = [
-            (s.bits_per_sample or 16, s.sample_rate or 44100)
-            for s in matching
-        ]
-        # Most frequent resolution; tie-break by highest (bits, sample_rate)
-        pair_counts = Counter(pairs)
-        best_bits, best_sr = max(
-            pair_counts.keys(),
-            key=lambda p: (pair_counts[p], p[0], p[1]),
-        )
-        base = f"[{best_bits}Bit-{format_sample_rate_khz(best_sr)}]"
-        if dominant_codec == "alac":
-            return f"{base} [ALAC]"
-        return base
+    for spec in specs:
+        badge = format_track_quality_badge(spec)
+        if not badge:
+            continue
+        badge_counts[badge] += 1
+        tk = _spec_tiebreak_key(spec)
+        if badge not in badge_best_spec or tk > badge_best_spec[badge]:
+            badge_best_spec[badge] = tk
 
-    if dominant_codec in ("mp3", "aac", "ogg"):
-        bitrates = [s.bitrate for s in matching if s.bitrate and s.bitrate > 0]
-        avg_bps = round(sum(bitrates) / len(bitrates)) if bitrates else 0
-        rate_badge = f"[{format_bitrate_k(avg_bps)}]" if avg_bps > 0 else ""
-        if dominant_codec == "mp3":
-            return rate_badge
-        codec_badge = f"[{dominant_codec.upper()}]"
-        return f"{rate_badge} {codec_badge}".strip()
+    if not badge_counts:
+        return ""
 
-    if dominant_codec == "dsd":
-        rates = [s.sample_rate for s in matching if s.sample_rate and s.sample_rate > 0]
-        if rates:
-            rate_counts = Counter(rates)
-            best_sr = max(rate_counts.keys(), key=lambda r: (rate_counts[r], r))
-        else:
-            best_sr = 2822400
-        return f"[{format_dsd_label(best_sr)}]"
-
-    return ""
+    dominant_badge = max(
+        badge_counts.keys(),
+        key=lambda b: (badge_counts[b], badge_best_spec[b]),
+    )
+    is_mixed = len(badge_counts) > 1
+    return f"{dominant_badge} (v)" if is_mixed else dominant_badge
 
 
 # --- SACD ISO binary inspection ---
