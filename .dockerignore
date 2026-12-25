@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.git/
+tests/
+sample_inbox/
+sample_library/
+*.egg-info/

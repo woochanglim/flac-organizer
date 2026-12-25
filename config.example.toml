@@ -1,0 +1,63 @@
+# flac-organizer 설정 파일 예시
+# 사용법: flac-organize -i /music/inbox -o /music/library -c config.toml --dry-run
+
+[general]
+# "copy" (원본 유지하며 정리본 생성) 또는 "move" (파일 이동/제자리 정리)
+mode = "copy"
+dry_run = false
+# mode = "move" 일 때 비어버린 원본 하위 폴더 삭제 여부
+prune_empty_dirs = true
+# 가사(.lrc), 커버 이미지(cover.jpg 등), .cue/.log 동반 이동/복사
+include_sidecars = true
+
+[tags]
+# macOS/Linux/NAS 간 한글 자소 분리(NFD)를 NFC로 통일
+normalize_unicode_nfc = true
+# 앞뒤 공백 및 중복 공백 제거
+strip_whitespace = true
+# DATE / ORIGINALDATE 태그 정규화 (레거시 YEAR -> DATE 마이그레이션 포함)
+normalize_date = true
+# DATE 태그 저장 포맷: "iso" (YYYY-MM-DD, 표준 권장) 또는 "dot" (YYYY.MM.DD)
+date_tag_style = "iso"
+# TRACKNUMBER / TRACKTOTAL 자릿수 패딩 (2 -> "01", 0 -> "1")
+tracknumber_pad_width = 2
+# DISCNUMBER / DISCTOTAL 자릿수 패딩 (0 -> "1", 2 -> "01")
+discnumber_pad_width = 0
+# ALBUMARTIST가 비어 있을 때 자동 채우기 (컴필레이션은 Various Artists로 처리)
+fill_missing_albumartist = true
+various_artists_name = "Various Artists"
+# 빈 값 태그 제거
+remove_empty_tags = true
+# 레거시 TOTALTRACKS/TOTALDISCS -> TRACKTOTAL/DISCTOTAL 통일
+migrate_legacy_totals = true
+# true로 설정하면 아래 allowed_tags 외의 비표준 태그를 제거합니다 (기본값 false: 비파괴)
+prune_unknown_tags = false
+# allowed_tags = ["TITLE", "ARTIST", "ALBUMARTIST", "ALBUM", "DATE", "TRACKNUMBER", "TRACKTOTAL", "DISCNUMBER", "DISCTOTAL", "GENRE", "REPLAYGAIN_TRACK_GAIN", "REPLAYGAIN_TRACK_PEAK", "REPLAYGAIN_ALBUM_GAIN", "REPLAYGAIN_ALBUM_PEAK", "REPLAYGAIN_REFERENCE_LOUDNESS"]
+
+[naming]
+# 폴더 포맷: Artist / [YYYY.mm.dd] Album / 01. Title.flac
+# 멀티 디스크 앨범은 자동으로 101. Title.flac, 201. Title.flac 형식을 적용합니다.
+date_separator = "."
+# true로 설정하면 싱글 디스크도 101. Title.flac 형식을 강제합니다.
+always_disc_prefix = false
+# 필수 태그(ARTIST/ALBUM/TITLE/TRACKNUMBER) 누락 시 건너뛸지 여부 (false 권장)
+allow_unknown_metadata = false
+# 파일명 금지 문자(/ \ : * ? " < > |) 치환 방식: "fullwidth" (전각, 권장) 또는 "underscore" (_)
+sanitize_style = "fullwidth"
+# 파일명 최대 바이트 수 (UTF-8 기준, ext4/SMB 호환)
+max_component_bytes = 240
+
+[replaygain]
+enabled = true
+# "auto" (rsgain 우선, 없으면 metaflac 사용) | "rsgain" | "metaflac"
+backend = "auto"
+# true이면 이미 ReplayGain 태그가 있는 앨범도 다시 계산
+force = false
+# rsgain 목표 라우드니스 (ReplayGain 2.0 / EBU R128 표준: -18.0 LUFS)
+loudness = -18.0
+# True Peak 계산 활성화 (디지털 클리핑 방지에 권장)
+true_peak = true
+# rsgain 클리핑 보호: "p" (양수 게인에만 적용, 권장) | "a" (항상) | "n" (사용 안 함)
+clip_mode = "p"
+# ReplayGain 기록 시 파일 수정 시각(mtime) 유지
+preserve_mtime = false

@@ -1,0 +1,23 @@
+services:
+  flac-organizer:
+    build: .
+    image: flac-organizer:latest
+    # NAS 공유 폴더 권한에 맞게 PUID/PGID 설정 (예: Synology 기본 1026:100, 일반 Linux 1000:1000)
+    user: "${PUID:-1000}:${PGID:-1000}"
+    volumes:
+      # 원본(정리 전) FLAC 폴더
+      - ./sample_inbox:/music/inbox:ro
+      # 정리된 라이브러리 출력 폴더
+      - ./sample_library:/music/library
+      # 선택: 설정 파일 마운트
+      - ./config.example.toml:/config/config.toml:ro
+    # 기본은 안전한 dry-run 미리보기! 실제 실행 시 --dry-run 제거
+    command:
+      - "-i"
+      - "/music/inbox"
+      - "-o"
+      - "/music/library"
+      - "-c"
+      - "/config/config.toml"
+      - "--dry-run"
+      - "-v"
