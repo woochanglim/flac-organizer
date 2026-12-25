@@ -1029,6 +1029,101 @@ class MetadataLookupClient:
                 _add(seg)
         return terms
 
+    @staticmethod
+    def refine_folder_hints(folder_hints: list[TrackHints]) -> None:
+        """Apply cross-track filename consensus refinement across a folder's hints."""
+        _refine_folder_hints_from_filename_segments(folder_hints)
+
+    def lookup_folder_tracks_provider(
+        self,
+        provider: str,
+        candidates: list[TrackHints],
+        *,
+        on_track_progress: Callable[[Path, str], None] | None = None,
+    ) -> dict[Path, TrackLookupResult]:
+        """Run a single metadata provider against candidate tracks in one folder."""
+        if not candidates:
+            return {}
+        if provider == "itunes":
+            return self._lookup_folder_itunes(candidates, on_track_progress=on_track_progress)
+        if provider == "discogs":
+            return self._lookup_folder_discogs(candidates)
+        if provider == "musicbrainz":
+            return self._lookup_folder_musicbrainz(candidates, on_track_progress=on_track_progress)
+        return {}
+
+    def lookup_disc_image_provider(
+        self,
+        provider: str,
+        hint: TrackHints,
+    ) -> TrackLookupResult | None:
+        """Run a single metadata provider against one SACD .iso disc image hint."""
+        album_hint = hint.album or hint.title
+        artist_hint = hint.albumartist or hint.artist
+        if not album_hint:
+            return None
+        if provider == "itunes":
+            return self._lookup_disc_image_itunes(hint, album_hint, artist_hint)
+        if provider == "musicbrainz":
+            return self._lookup_disc_image_musicbrainz(hint, album_hint, artist_hint)
+        if provider == "discogs":
+            return self._lookup_disc_image_discogs(hint, album_hint, artist_hint)
+        return None
+
+    def merge_provider_results(
+        self,
+        matched: dict[Path, TrackLookupResult],
+        final_results: dict[Path, TrackLookupResult],
+        provisional_results: dict[Path, TrackLookupResult],
+    ) -> int:
+        """Merge a provider's matches into final/provisional dicts following JP-original rules.
+
+        Returns the number of tracks newly matched or upgraded by this provider.
+        """
+        hits = 0
+        for path, res in matched.items():
+            has_jp = _result_has_jp_original(res)
+            has_kr = _result_has_hangul(res)
+            if not self.cfg.prefer_japanese_script or has_jp or has_kr:
+                prev = provisional_results.get(path)
+                if prev is not None and prev.provider != res.provider and has_jp:
+                    res.detail = f"{res.detail} [upgraded from {prev.provider} for JP original]"
+                final_results[path] = res
+                hits += 1
+            else:
+                # Keep highest-priority non-JP match provisionally while checking later providers for JP original
+                if path not in provisional_results:
+                    provisional_results[path] = res
+                    hits += 1
+        return hits
+
+    def finalize_provider_results(
+        self,
+        hints: list[TrackHints],
+        final_results: dict[Path, TrackLookupResult],
+        provisional_results: dict[Path, TrackLookupResult],
+        *,
+        is_disc_image: bool = False,
+    ) -> dict[Path, TrackLookupResult]:
+        """Produce final per-path TrackLookupResult after all configured providers have run."""
+        results: dict[Path, TrackLookupResult] = {}
+        last_provider = self.cfg.providers[-1] if self.cfg.providers else ""
+        for h in hints:
+            if h.source in final_results:
+                results[h.source] = final_results[h.source]
+            elif h.source in provisional_results:
+                prov = provisional_results[h.source]
+                if self.cfg.prefer_japanese_script and last_provider and prov.provider != last_provider:
+                    prov.detail = f"{prov.detail} [checked through {last_provider}, no JP original found]"
+                results[h.source] = prov
+            else:
+                prefix = "no disc image match" if is_disc_image else "no match"
+                results[h.source] = TrackLookupResult(
+                    provider="not_found",
+                    detail=f"{prefix} across {','.join(self.cfg.providers)} (hints: {h.summary()})",
+                )
+        return results
+
     def lookup_folder_tracks(
         self,
         folder_hints: list[TrackHints],
@@ -1040,7 +1135,7 @@ class MetadataLookupClient:
         providers all the way through the last provider (e.g. MusicBrainz) to see if a
         Japanese original release exists before committing the final result.
         """
-        _refine_folder_hints_from_filename_segments(folder_hints)
+        self.refine_folder_hints(folder_hints)
 
         final_results: dict[Path, TrackLookupResult] = {}
         provisional_results: dict[Path, TrackLookupResult] = {}
@@ -1049,92 +1144,33 @@ class MetadataLookupClient:
             candidates = [h for h in folder_hints if h.source not in final_results]
             if not candidates:
                 break
+            matched = self.lookup_folder_tracks_provider(provider, candidates)
+            self.merge_provider_results(matched, final_results, provisional_results)
 
-            if provider == "itunes":
-                matched = self._lookup_folder_itunes(candidates)
-            elif provider == "discogs":
-                matched = self._lookup_folder_discogs(candidates)
-            elif provider == "musicbrainz":
-                matched = self._lookup_folder_musicbrainz(candidates)
-            else:
-                matched = {}
-
-            for path, res in matched.items():
-                has_jp = _result_has_jp_original(res)
-                has_kr = _result_has_hangul(res)
-                if not self.cfg.prefer_japanese_script or has_jp or has_kr:
-                    prev = provisional_results.get(path)
-                    if prev is not None and prev.provider != res.provider and has_jp:
-                        res.detail = f"{res.detail} [upgraded from {prev.provider} for JP original]"
-                    final_results[path] = res
-                else:
-                    # Keep highest-priority non-JP match provisionally while checking later providers for JP original
-                    if path not in provisional_results:
-                        provisional_results[path] = res
-
-        results: dict[Path, TrackLookupResult] = {}
-        last_provider = self.cfg.providers[-1] if self.cfg.providers else ""
-        for h in folder_hints:
-            if h.source in final_results:
-                results[h.source] = final_results[h.source]
-            elif h.source in provisional_results:
-                prov = provisional_results[h.source]
-                if self.cfg.prefer_japanese_script and last_provider and prov.provider != last_provider:
-                    prov.detail = f"{prov.detail} [checked through {last_provider}, no JP original found]"
-                results[h.source] = prov
-            else:
-                results[h.source] = TrackLookupResult(
-                    provider="not_found",
-                    detail=f"no match across {','.join(self.cfg.providers)} (hints: {h.summary()})",
-                )
-
-        return results
+        return self.finalize_provider_results(folder_hints, final_results, provisional_results)
 
     def lookup_disc_image(self, hint: TrackHints) -> TrackLookupResult:
         """Resolve album-level metadata (artist, album, date, disc) for an SACD .iso disc image."""
         album_hint = hint.album or hint.title
-        artist_hint = hint.albumartist or hint.artist
         if not album_hint:
             return TrackLookupResult(
                 provider="not_found",
                 detail=f"no album hint for disc image (hints: {hint.summary()})",
             )
 
-        provisional: TrackLookupResult | None = None
+        final_results: dict[Path, TrackLookupResult] = {}
+        provisional_results: dict[Path, TrackLookupResult] = {}
 
         for provider in self.cfg.providers:
-            res: TrackLookupResult | None = None
-            if provider == "itunes":
-                res = self._lookup_disc_image_itunes(hint, album_hint, artist_hint)
-            elif provider == "musicbrainz":
-                res = self._lookup_disc_image_musicbrainz(hint, album_hint, artist_hint)
-            elif provider == "discogs":
-                res = self._lookup_disc_image_discogs(hint, album_hint, artist_hint)
+            if hint.source in final_results:
+                break
+            res = self.lookup_disc_image_provider(provider, hint)
+            if res is not None:
+                self.merge_provider_results({hint.source: res}, final_results, provisional_results)
 
-            if res is None:
-                continue
-
-            has_jp = _result_has_jp_original(res)
-            has_kr = _result_has_hangul(res)
-            if not self.cfg.prefer_japanese_script or has_jp or has_kr:
-                if provisional is not None and provisional.provider != res.provider and has_jp:
-                    res.detail = f"{res.detail} [upgraded from {provisional.provider} for JP original]"
-                return res
-            if provisional is None:
-                provisional = res
-
-        if provisional is not None:
-            last_provider = self.cfg.providers[-1] if self.cfg.providers else ""
-            if self.cfg.prefer_japanese_script and last_provider and provisional.provider != last_provider:
-                provisional.detail = (
-                    f"{provisional.detail} [checked through {last_provider}, no JP original found]"
-                )
-            return provisional
-
-        return TrackLookupResult(
-            provider="not_found",
-            detail=f"no disc image match across {','.join(self.cfg.providers)} (hints: {hint.summary()})",
-        )
+        return self.finalize_provider_results(
+            [hint], final_results, provisional_results, is_disc_image=True
+        )[hint.source]
 
     def _lookup_disc_image_musicbrainz(
         self, hint: TrackHints, album_hint: str, artist_hint: str | None
@@ -1447,6 +1483,8 @@ class MetadataLookupClient:
     def _lookup_folder_itunes(
         self,
         hints_list: list[TrackHints],
+        *,
+        on_track_progress: Callable[[Path, str], None] | None = None,
     ) -> dict[Path, TrackLookupResult]:
         countries = self._ordered_itunes_countries(hints_list)
         album_hint = next((h.album for h in hints_list if h.album), None)
@@ -1505,13 +1543,22 @@ class MetadataLookupClient:
             for path, res in discovered.items():
                 combined.setdefault(path, res)
 
+        # Notify already album-matched tracks immediately before slow single-track fallbacks
+        if on_track_progress is not None:
+            for h in hints_list:
+                if h.source in combined:
+                    on_track_progress(h.source, h.source.name)
+
         # Single-track fallback for any remaining files with filename titles
         for h in hints_list:
-            if h.source in combined or not h.title:
+            if h.source in combined:
                 continue
-            song_res = self._lookup_single_itunes_song(h, countries)
-            if song_res is not None:
-                combined[h.source] = song_res
+            if h.title:
+                song_res = self._lookup_single_itunes_song(h, countries)
+                if song_res is not None:
+                    combined[h.source] = song_res
+            if on_track_progress is not None:
+                on_track_progress(h.source, h.source.name)
 
         return combined
 
@@ -1789,6 +1836,8 @@ class MetadataLookupClient:
     def _lookup_folder_musicbrainz(
         self,
         hints_list: list[TrackHints],
+        *,
+        on_track_progress: Callable[[Path, str], None] | None = None,
     ) -> dict[Path, TrackLookupResult]:
         matched: dict[Path, TrackLookupResult] = {}
 
@@ -1807,9 +1856,19 @@ class MetadataLookupClient:
             if release is not None:
                 matched.update(self._match_hints_to_mb_release(hints_list, release))
 
+        reported: set[Path] = set()
+        if on_track_progress is not None:
+            for h in hints_list:
+                if h.source in matched:
+                    reported.add(h.source)
+                    on_track_progress(h.source, h.source.name)
+
         # Fallback: filename-based recording search (and release expansion if a release MBID is found)
         for h in hints_list:
             if h.source in matched:
+                if on_track_progress is not None and h.source not in reported:
+                    reported.add(h.source)
+                    on_track_progress(h.source, h.source.name)
                 continue
             if h.title:
                 rec_res = self._lookup_single_mb_recording(h)
@@ -1828,6 +1887,12 @@ class MetadataLookupClient:
                         if rel_detail is not None:
                             for p, r in self._match_hints_to_mb_release(remaining, rel_detail).items():
                                 matched.setdefault(p, r)
+                                if on_track_progress is not None and p not in reported:
+                                    reported.add(p)
+                                    on_track_progress(p, p.name)
+            if on_track_progress is not None and h.source not in reported:
+                reported.add(h.source)
+                on_track_progress(h.source, h.source.name)
 
         return matched
 

@@ -2615,3 +2615,133 @@ def test_mixed_filename_splitting_with_garbled_tags_and_miss_keeps_original(tmp_
     assert "REPLAYGAIN_TRACK_GAIN" in kept_audio
 
 
+def test_step2_granular_substep_progress_reporting(tmp_path: Path) -> None:
+    import io
+
+    from flac_organizer.progress import ProgressReporter
+
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+
+    # Album 1: Korean album resolved immediately in iTunes (KR)
+    _make_real_flac(inbox / "아이유 - LILAC" / "01. 라일락.flac", {})
+    # Album 2: Track not in iTunes/Discogs, resolved in MusicBrainz
+    _make_real_flac(inbox / "Kenshi Yonezu - STRAY SHEEP" / "01. Campanella.flac", {})
+
+    def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        if "itunes.apple.com/search" in url and "LILAC" in url and "country=KR" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 4001,
+                        "artistName": "아이유",
+                        "collectionName": "LILAC",
+                        "trackCount": 1,
+                        "releaseDate": "2021-03-25T07:00:00Z",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=4001" in url:
+            return {
+                "resultCount": 2,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 4001},
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "라일락",
+                        "artistName": "아이유",
+                        "trackNumber": 1,
+                        "trackCount": 1,
+                        "discNumber": 1,
+                        "discCount": 1,
+                    },
+                ],
+            }
+        if "musicbrainz.org/ws/2/release/?" in url and "STRAY" in url:
+            return {
+                "releases": [
+                    {
+                        "id": "mb-ss-1",
+                        "score": 98,
+                        "title": "STRAY SHEEP",
+                        "country": "JP",
+                        "date": "2020-08-05",
+                        "track-count": 1,
+                        "text-representation": {"script": "Jpan"},
+                        "artist-credit": [{"name": "米津玄師", "artist": {"id": "art-y", "name": "米津玄師"}}],
+                    }
+                ]
+            }
+        if "musicbrainz.org/ws/2/release/mb-ss-1" in url:
+            return {
+                "id": "mb-ss-1",
+                "title": "STRAY SHEEP",
+                "date": "2020-08-05",
+                "artist-credit": [{"name": "米津玄師", "artist": {"id": "art-y", "name": "米津玄師"}}],
+                "media": [
+                    {
+                        "position": 1,
+                        "track-count": 1,
+                        "tracks": [{"position": 1, "title": "カムパネルラ", "recording": {"id": "rec-1", "title": "カムパネルラ"}}],
+                    }
+                ],
+            }
+        if "musicbrainz.org/ws/2/artist/art-y" in url:
+            return {
+                "id": "art-y",
+                "name": "米津玄師",
+                "country": "JP",
+                "aliases": [{"name": "Kenshi Yonezu", "locale": "en", "primary": True}],
+            }
+        return {}
+
+    cfg = OrganizerConfig(mode="copy")
+    buf = io.StringIO()
+    prog = ProgressReporter(stream=buf, enabled=True, inline=True)
+    report = organize_library(
+        inbox,
+        library,
+        cfg,
+        lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_http),
+        progress=prog,
+    )
+    assert not report.errors
+
+    out = buf.getvalue()
+    # 5 main steps (1, 3, 4, 5, 6) + 5 Step-2 substeps (2-1..2-5) = exactly 10 lines!
+    assert out.count("\n") == 10
+    assert "[Step 1/6]" in out
+    assert "[Step 2-1/5] 힌트 추출 (태그/폴더/파일명)" in out
+    assert "[Step 2-2/5] iTunes 조회" in out
+    assert "[Step 2-3/5] Discogs 조회" in out
+    assert "[Step 2-4/5] MusicBrainz 조회" in out
+    assert "[Step 2-5/5] 온라인 태그 병합 & 검증" in out
+    assert "매칭 1곡" in out
+    assert "반영 2곡, 유지 0곡, 미발견 0곡" in out
+    assert "조회 중:" in out
+    # Discogs & MusicBrainz only queried the 1 remaining track (1/1), NOT the already-resolved Korean track!
+    assert "[Step 2-3/5] Discogs 조회: [####################] 100.0% (1/1," in out
+    assert "[Step 2-4/5] MusicBrainz 조회: [####################] 100.0% (1/1," in out
+
+    # Also test case where iTunes resolves 100% of tracks -> Discogs & MusicBrainz immediately show '이전 단계에서 완료'
+    in_kr = tmp_path / "in_kr_only"
+    out_kr = tmp_path / "out_kr_only"
+    _make_real_flac(in_kr / "아이유 - LILAC" / "01. 라일락.flac", {})
+    buf_kr = io.StringIO()
+    rep_kr = organize_library(
+        in_kr,
+        out_kr,
+        cfg,
+        lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_http),
+        progress=ProgressReporter(stream=buf_kr, enabled=True, inline=True),
+    )
+    assert not rep_kr.errors
+    kr_out = buf_kr.getvalue()
+    assert "[Step 2-3/5] Discogs 조회: 100.0% (0/0 - 이전 단계에서 완료)" in kr_out
+    assert "[Step 2-4/5] MusicBrainz 조회: 100.0% (0/0 - 이전 단계에서 완료)" in kr_out
+
+
+

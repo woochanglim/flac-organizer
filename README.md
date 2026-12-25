@@ -47,9 +47,16 @@
 - 한글 자소 분리(NFD → NFC) 통일, 공백·빈 태그 정리, `TRACKNUMBER`/`TRACKTOTAL`·`DISCNUMBER`/`DISCTOTAL` 분리, `DATE` 표준화, 다중 아티스트 폴더 `Various Artist` 통합, 임베디드 커버 아트 보존.
 - **`rsgain`** (EBU R128 / ReplayGain 2.0, `-18.0 LUFS`, True Peak, `-c p`) 기본 사용, 미설치 시 **`metaflac`** 자동 폴백. 멀티 디스크 포함 앨범 폴더 전체 단위로 Track/Album Gain 일관 계산.
 
-### 5. 스텝별 실시간 진행률(%) & 상세 로그 / JSON 리포트
-- 실행 중 6단계(`[Step 1/6]` ~ `[Step 6/6]`)별로 **동일 스텝 내에서는 한 줄을 실시간 갱신**하고, 스텝이 완료될 때만 줄바꿈하여 깔끔하게 표시합니다 (`--plain-progress`로 줄별 출력, `--no-progress`로 비활성화 가능):
-  - `Step 1/6` 오디오 스캔 & 메타데이터 읽기 → `Step 2/6` 온라인 태그 조회 → `Step 3/6` 태그 정규화 & 아티스트 규칙 → `Step 4/6` **태그 기록·검증 후 파일명/폴더 정리** → `Step 5/6` 동반 파일(Sidecar) 정리 → `Step 6/6` ReplayGain 계산
+### 5. 스텝별 실시간 진행률(%) & Step 2 세부 진행률 / 상세 로그 · JSON 리포트
+- 실행 중 각 단계별로 **동일 스텝(또는 세부 스텝) 내에서는 한 줄을 실시간 갱신**하고, 단계가 완료될 때만 줄바꿈하여 깔끔하게 표시합니다 (`--plain-progress`로 줄별 출력, `--no-progress`로 비활성화 가능):
+  - `Step 1/6` 오디오 스캔 & 메타데이터 읽기
+  - **Step 2 (온라인 태그 조회) 세부 단계별 진행률**:
+    - `Step 2-1/5` 힌트 추출 (태그/폴더/파일명)
+    - `Step 2-2/5` iTunes 조회 (폴더/트랙별 실시간 진행률 + 매칭 곡 수)
+    - `Step 2-3/5` Discogs 조회 (남은 미확정 곡만 조회, 이미 완료 시 즉시 완료 표기)
+    - `Step 2-4/5` MusicBrainz 조회 (남은 미확정/원문 업그레이드 대상만 조회)
+    - `Step 2-5/5` 온라인 태그 병합 & 검증 (반영·유지·미발견 곡 수 요약)
+  - `Step 3/6` 태그 정규화 & 아티스트 규칙 → `Step 4/6` **태그 기록·검증 후 파일명/폴더 정리** → `Step 5/6` 동반 파일(Sidecar) 정리 → `Step 6/6` ReplayGain 계산
 - 파일명 변경/이동은 항상 **태그 기록 및 재읽기 검증이 성공한 뒤**에만 확정되므로, 태그 쓰기 실패 시 파일명이 바뀌거나 깨진 복사본이 남지 않습니다.
 - `--log-file`과 `--report`에 각 파일이 **어느 단계까지 반영되었는지** 명확히 기록합니다:
   - `action_level`: `full` (태그+경로+ReplayGain 전체 반영) / `replaygain_only` (태그 미발견 → ReplayGain만 반영) / `tag_and_path_only` / `unchanged` / `error`

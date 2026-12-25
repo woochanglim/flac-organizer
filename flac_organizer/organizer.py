@@ -780,30 +780,138 @@ def organize_library(
                     lookup_tracks_by_folder[item.source.parent].append(item)
 
         lookup_total = sum(len(v) for v in lookup_tracks_by_folder.values()) + len(lookup_disc_images)
-        lookup_label = "온라인 태그 조회 (강제)" if cfg.lookup.force_update else "온라인 태그 조회"
-        prog.start_step(2, total_steps, lookup_label, lookup_total)
-        lookup_done = 0
-
         lookup_tag = "[LOOKUP FORCE]" if cfg.lookup.force_update else "[LOOKUP]"
-        for folder, items in sorted(lookup_tracks_by_folder.items()):
-            hints_list: list[TrackHints] = [
-                extract_hints_from_path(
+
+        if lookup_total == 0:
+            prog.start_step(2, total_steps, "온라인 태그 조회", 0)
+        else:
+            providers = list(cfg.lookup.providers)
+            provider_labels = {
+                "itunes": "iTunes 조회",
+                "discogs": "Discogs 조회",
+                "musicbrainz": "MusicBrainz 조회",
+            }
+            total_substeps = 2 + len(providers)
+
+            # Step 2-1: Extract & refine hints from tags / folder / split filenames
+            prog.start_substep(2, 1, total_substeps, "힌트 추출 (태그/폴더/파일명)", lookup_total)
+            folder_hints_map: dict[Path, list[TrackHints]] = {}
+            disc_hints_map: dict[Path, TrackHints] = {}
+            hint_done = 0
+
+            for folder, items in sorted(lookup_tracks_by_folder.items()):
+                hints_list: list[TrackHints] = []
+                for it in items:
+                    hints_list.append(
+                        extract_hints_from_path(
+                            it.source,
+                            input_dir,
+                            it.working_tags,
+                            ignore_existing_tags=(it.tag_issue == "unreadable"),
+                        )
+                    )
+                    hint_done += 1
+                    prog.update(hint_done, it.source.name)
+                client.refine_folder_hints(hints_list)
+                folder_hints_map[folder] = hints_list
+                logger.info(
+                    "%s Resolving %d track(s) in %s via %s",
+                    lookup_tag,
+                    len(items),
+                    folder,
+                    ",".join(providers),
+                )
+
+            for it in lookup_disc_images:
+                disc_hints_map[it.source] = extract_hints_from_path(
                     it.source,
                     input_dir,
                     it.working_tags,
                     ignore_existing_tags=(it.tag_issue == "unreadable"),
                 )
-                for it in items
-            ]
-            logger.info(
-                "%s Resolving %d track(s) in %s via %s",
-                lookup_tag,
-                len(items),
-                folder,
-                ",".join(cfg.lookup.providers),
-            )
-            lookup_results: dict[Path, TrackLookupResult] = client.lookup_folder_tracks(hints_list)
-            for it in items:
+                hint_done += 1
+                prog.update(hint_done, it.source.name)
+            prog.finish_step()
+
+            # Step 2-2 .. 2-(1+len(providers)): Per-provider lookup with live folder/track progress
+            final_by_folder: dict[Path, dict[Path, TrackLookupResult]] = {
+                f: {} for f in folder_hints_map
+            }
+            prov_by_folder: dict[Path, dict[Path, TrackLookupResult]] = {
+                f: {} for f in folder_hints_map
+            }
+            disc_final: dict[Path, TrackLookupResult] = {}
+            disc_prov: dict[Path, TrackLookupResult] = {}
+
+            for p_idx, provider in enumerate(providers, start=2):
+                p_label = provider_labels.get(provider, f"{provider} 조회")
+                pending_folders: list[tuple[Path, list[TrackHints]]] = []
+                for folder, hints_list in sorted(folder_hints_map.items()):
+                    cands = [h for h in hints_list if h.source not in final_by_folder[folder]]
+                    if cands:
+                        pending_folders.append((folder, cands))
+                pending_discs = [
+                    it for it in lookup_disc_images if it.source not in disc_final
+                ]
+                pending_total = sum(len(c) for _, c in pending_folders) + len(pending_discs)
+
+                prog.start_substep(
+                    2,
+                    p_idx,
+                    total_substeps,
+                    p_label,
+                    pending_total,
+                    empty_reason="이전 단계에서 완료",
+                )
+                if pending_total == 0:
+                    continue
+
+                checked_paths: set[Path] = set()
+                provider_hits = 0
+
+                for folder, cands in pending_folders:
+                    folder_label = folder.name or str(folder)
+                    if prog.inline:
+                        prog.update(len(checked_paths), f"조회 중: {folder_label}", force=True)
+
+                    def _on_track(path: Path, name: str, fl: str = folder_label) -> None:
+                        checked_paths.add(path)
+                        prog.update(len(checked_paths), f"[{fl}] {name}")
+
+                    matched = client.lookup_folder_tracks_provider(
+                        provider, cands, on_track_progress=_on_track
+                    )
+                    provider_hits += client.merge_provider_results(
+                        matched, final_by_folder[folder], prov_by_folder[folder]
+                    )
+                    for h in cands:
+                        if h.source not in checked_paths:
+                            checked_paths.add(h.source)
+                            prog.update(len(checked_paths), f"[{folder_label}] {h.source.name}")
+
+                for it in pending_discs:
+                    hint = disc_hints_map[it.source]
+                    if prog.inline:
+                        prog.update(len(checked_paths), f"조회 중: {it.source.name}", force=True)
+                    res = client.lookup_disc_image_provider(provider, hint)
+                    if res is not None:
+                        provider_hits += client.merge_provider_results(
+                            {it.source: res}, disc_final, disc_prov
+                        )
+                    checked_paths.add(it.source)
+                    prog.update(len(checked_paths), it.source.name)
+
+                prog.finish_step(detail=f"매칭 {provider_hits}곡")
+
+            # Step 2-last: Finalize, apply native-language guard, and merge resolved tags
+            prog.start_substep(2, total_substeps, total_substeps, "온라인 태그 병합 & 검증", lookup_total)
+            merge_done = 0
+            applied_cnt = 0
+            kept_cnt = 0
+            miss_cnt = 0
+
+            def _apply_lookup_res(it: _ScannedTrack, res: TrackLookupResult | None) -> None:
+                nonlocal applied_cnt, kept_cnt, miss_cnt
                 had_complete_tags = (
                     it.tag_issue == "ok"
                     and not _missing_core_tags(
@@ -811,7 +919,6 @@ def organize_library(
                     )
                 )
                 existing_native_kind = _tags_native_script_kind(it.working_tags)
-                res = lookup_results.get(it.source)
                 if res and res.provider != "not_found" and res.tags:
                     if (
                         had_complete_tags
@@ -823,6 +930,7 @@ def organize_library(
                             f"online ({res.provider}) had no native ({existing_native_kind}) tags "
                             "-> kept existing native tags"
                         )
+                        kept_cnt += 1
                         logger.info(
                             "[LOOKUP KEPT NATIVE] %s -> %s",
                             it.source.name,
@@ -846,6 +954,7 @@ def organize_library(
                         it.jp_artist_detail = res.jp_artist_detail
                         album_raw = extract_first(it.working_tags, "ALBUM") or ""
                         it.album_key = (it.source.parent, clean_string(album_raw, cfg.tags).lower())
+                        applied_cnt += 1
                         logger.info(
                             "[LOOKUP OK] %s -> %s (%s) [jp_artist=%s]",
                             it.source.name,
@@ -858,6 +967,7 @@ def organize_library(
                     if had_complete_tags:
                         it.tag_source = "existing"
                         it.lookup_detail = f"force-lookup miss (kept existing tags): {miss_detail}"
+                        kept_cnt += 1
                         logger.info(
                             "[LOOKUP MISS -> KEPT EXISTING] %s -> %s",
                             it.source,
@@ -869,85 +979,31 @@ def organize_library(
                             it.lookup_detail = f"{it.tag_issue} ({it.tag_issue_detail}); {miss_detail}"
                         else:
                             it.lookup_detail = miss_detail
+                        miss_cnt += 1
                         logger.warning("[LOOKUP MISS] %s -> %s", it.source, it.lookup_detail)
-                lookup_done += 1
-                prog.update(lookup_done, it.source.name)
 
-        for it in lookup_disc_images:
-            had_complete_tags = (
-                it.tag_issue == "ok"
-                and not _missing_core_tags(
-                    it.working_tags, cfg, is_disc_image=it.spec.is_disc_image
+            for folder, items in sorted(lookup_tracks_by_folder.items()):
+                finalized = client.finalize_provider_results(
+                    folder_hints_map[folder], final_by_folder[folder], prov_by_folder[folder]
                 )
-            )
-            existing_native_kind = _tags_native_script_kind(it.working_tags)
-            hint = extract_hints_from_path(
-                it.source,
-                input_dir,
-                it.working_tags,
-                ignore_existing_tags=(it.tag_issue == "unreadable"),
-            )
-            res = client.lookup_disc_image(hint)
-            if res.provider != "not_found" and res.tags:
-                if (
-                    had_complete_tags
-                    and existing_native_kind is not None
-                    and not _has_matching_native_script(res.tags, existing_native_kind)
-                ):
-                    it.tag_source = "existing"
-                    it.lookup_detail = (
-                        f"online ({res.provider}) had no native ({existing_native_kind}) tags "
-                        "-> kept existing native tags"
-                    )
-                    logger.info(
-                        "[LOOKUP KEPT NATIVE] %s -> %s",
-                        it.source.name,
-                        it.lookup_detail,
-                    )
-                else:
-                    allow_en_jp = res.jp_artist_status in ("applied", "already_compliant")
-                    it.working_tags = _merge_lookup_tags(
-                        it.working_tags,
-                        res.tags,
-                        allow_en_artist_for_jp=allow_en_jp,
-                    )
-                    it.tag_source = res.provider
-                    detail_suffix = ""
-                    if it.tag_issue in ("garbled", "unreadable"):
-                        detail_suffix = f" [repaired {it.tag_issue} tags]"
-                    elif cfg.lookup.force_update and had_complete_tags:
-                        detail_suffix = " [force-updated]"
-                    it.lookup_detail = f"{res.detail}{detail_suffix}"
-                    it.jp_artist_status = res.jp_artist_status
-                    it.jp_artist_detail = res.jp_artist_detail
-                    album_raw = extract_first(it.working_tags, "ALBUM") or ""
-                    it.album_key = (it.source.parent, clean_string(album_raw, cfg.tags).lower())
-                    logger.info(
-                        "[LOOKUP OK] %s -> %s (%s) [jp_artist=%s]",
-                        it.source.name,
-                        res.provider,
-                        it.lookup_detail,
-                        res.jp_artist_status,
-                    )
-            else:
-                if had_complete_tags:
-                    it.tag_source = "existing"
-                    it.lookup_detail = f"force-lookup miss (kept existing tags): {res.detail}"
-                    logger.info(
-                        "[LOOKUP MISS -> KEPT EXISTING] %s -> %s",
-                        it.source,
-                        res.detail,
-                    )
-                else:
-                    it.tag_source = "not_found"
-                    if it.tag_issue in ("garbled", "unreadable") and it.tag_issue_detail:
-                        it.lookup_detail = f"{it.tag_issue} ({it.tag_issue_detail}); {res.detail}"
-                    else:
-                        it.lookup_detail = res.detail
-                    logger.warning("[LOOKUP MISS] %s -> %s", it.source, it.lookup_detail)
-            lookup_done += 1
-            prog.update(lookup_done, it.source.name)
-        prog.finish_step()
+                for it in items:
+                    _apply_lookup_res(it, finalized.get(it.source))
+                    merge_done += 1
+                    prog.update(merge_done, it.source.name)
+
+            if lookup_disc_images:
+                disc_finalized = client.finalize_provider_results(
+                    [disc_hints_map[it.source] for it in lookup_disc_images],
+                    disc_final,
+                    disc_prov,
+                    is_disc_image=True,
+                )
+                for it in lookup_disc_images:
+                    _apply_lookup_res(it, disc_finalized.get(it.source))
+                    merge_done += 1
+                    prog.update(merge_done, it.source.name)
+
+            prog.finish_step(detail=f"반영 {applied_cnt}곡, 유지 {kept_cnt}곡, 미발견 {miss_cnt}곡")
     else:
         prog.start_step(2, total_steps, "온라인 태그 조회 (비활성)", 0)
 
