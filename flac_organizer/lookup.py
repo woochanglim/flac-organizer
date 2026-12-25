@@ -399,9 +399,40 @@ def _default_http_get_json(url: str, headers: dict[str, str], timeout: float) ->
         return json.loads(resp.read().decode("utf-8"))
 
 
-class MetadataLookupClient:
-    """Rate-limited, cached MusicBrainz + Discogs metadata resolver."""
+_ITUNES_SUFFIX_RE = re.compile(r"\s*-\s*(?:Single|EP)\s*$", re.IGNORECASE)
+_ITUNES_LANG_MAP = {
+    "JP": "ja_jp",
+    "KR": "ko_kr",
+    "US": "en_us",
+}
 
+
+def _strip_itunes_suffix(name: str) -> str:
+    return _ITUNES_SUFFIX_RE.sub("", name).strip()
+
+
+def _result_has_jp_original(res: TrackLookupResult) -> bool:
+    """Return True if resolved tags contain Japanese script (Kana, or Kanji without Hangul)."""
+    for key in ("ALBUM", "TITLE", "ALBUMARTIST"):
+        val = extract_first(res.tags, key)
+        if val and has_japanese_script(val):
+            return True
+    return False
+
+
+def _result_has_hangul(res: TrackLookupResult) -> bool:
+    """Return True if resolved tags contain Korean Hangul."""
+    for key in ("ALBUM", "TITLE", "ALBUMARTIST", "ARTIST"):
+        val = extract_first(res.tags, key)
+        if val and has_hangul(val):
+            return True
+    return False
+
+
+class MetadataLookupClient:
+    """Rate-limited, cached iTunes + Discogs + MusicBrainz metadata resolver."""
+
+    ITUNES_BASE = "https://itunes.apple.com"
     MB_BASE = "https://musicbrainz.org/ws/2"
     DISCOGS_BASE = "https://api.discogs.com"
 
@@ -416,6 +447,8 @@ class MetadataLookupClient:
         self._artist_mbid_cache: dict[str, JapaneseArtistResolution] = {}
         self._artist_name_cache: dict[str, JapaneseArtistResolution] = {}
         self._mb_release_cache: dict[str, dict[str, Any] | None] = {}
+        self._itunes_collection_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self._itunes_artist_us_cache: dict[str, str | None] = {}
         self._discogs_auth_warned = False
 
     def _get_json(self, provider: str, url: str, extra_headers: dict[str, str] | None = None) -> dict[str, Any] | None:
@@ -620,29 +653,58 @@ class MetadataLookupClient:
         self,
         folder_hints: list[TrackHints],
     ) -> dict[Path, TrackLookupResult]:
-        """Resolve missing tags for a folder of FLAC files using configured providers."""
-        results: dict[Path, TrackLookupResult] = {}
-        remaining = list(folder_hints)
+        """Resolve missing tags across providers in priority order (default: iTunes -> Discogs -> MusicBrainz).
+
+        When prefer_japanese_script is True and an earlier provider returns a match
+        without Japanese original script (and not Korean Hangul), keep checking remaining
+        providers all the way through the last provider (e.g. MusicBrainz) to see if a
+        Japanese original release exists before committing the final result.
+        """
+        final_results: dict[Path, TrackLookupResult] = {}
+        provisional_results: dict[Path, TrackLookupResult] = {}
 
         for provider in self.cfg.providers:
-            if not remaining:
+            candidates = [h for h in folder_hints if h.source not in final_results]
+            if not candidates:
                 break
-            if provider == "musicbrainz":
-                matched = self._lookup_folder_musicbrainz(remaining)
+
+            if provider == "itunes":
+                matched = self._lookup_folder_itunes(candidates)
             elif provider == "discogs":
-                matched = self._lookup_folder_discogs(remaining)
+                matched = self._lookup_folder_discogs(candidates)
+            elif provider == "musicbrainz":
+                matched = self._lookup_folder_musicbrainz(candidates)
             else:
                 matched = {}
 
             for path, res in matched.items():
-                results[path] = res
-            remaining = [h for h in remaining if h.source not in results]
+                has_jp = _result_has_jp_original(res)
+                has_kr = _result_has_hangul(res)
+                if not self.cfg.prefer_japanese_script or has_jp or has_kr:
+                    prev = provisional_results.get(path)
+                    if prev is not None and prev.provider != res.provider and has_jp:
+                        res.detail = f"{res.detail} [upgraded from {prev.provider} for JP original]"
+                    final_results[path] = res
+                else:
+                    # Keep highest-priority non-JP match provisionally while checking later providers for JP original
+                    if path not in provisional_results:
+                        provisional_results[path] = res
 
-        for h in remaining:
-            results[h.source] = TrackLookupResult(
-                provider="not_found",
-                detail=f"no match across {','.join(self.cfg.providers)} (hints: {h.summary()})",
-            )
+        results: dict[Path, TrackLookupResult] = {}
+        last_provider = self.cfg.providers[-1] if self.cfg.providers else ""
+        for h in folder_hints:
+            if h.source in final_results:
+                results[h.source] = final_results[h.source]
+            elif h.source in provisional_results:
+                prov = provisional_results[h.source]
+                if self.cfg.prefer_japanese_script and last_provider and prov.provider != last_provider:
+                    prov.detail = f"{prov.detail} [checked through {last_provider}, no JP original found]"
+                results[h.source] = prov
+            else:
+                results[h.source] = TrackLookupResult(
+                    provider="not_found",
+                    detail=f"no match across {','.join(self.cfg.providers)} (hints: {h.summary()})",
+                )
 
         return results
 
@@ -656,50 +718,611 @@ class MetadataLookupClient:
                 detail=f"no album hint for disc image (hints: {hint.summary()})",
             )
 
+        provisional: TrackLookupResult | None = None
+
         for provider in self.cfg.providers:
-            if provider == "musicbrainz":
-                release = self._search_best_mb_release(
-                    album=album_hint,
-                    artist=artist_hint,
-                    date_hint=hint.date,
-                    expected_track_count=0,
+            res: TrackLookupResult | None = None
+            if provider == "itunes":
+                res = self._lookup_disc_image_itunes(hint, album_hint, artist_hint)
+            elif provider == "musicbrainz":
+                res = self._lookup_disc_image_musicbrainz(hint, album_hint, artist_hint)
+            elif provider == "discogs":
+                res = self._lookup_disc_image_discogs(hint, album_hint, artist_hint)
+
+            if res is None:
+                continue
+
+            has_jp = _result_has_jp_original(res)
+            has_kr = _result_has_hangul(res)
+            if not self.cfg.prefer_japanese_script or has_jp or has_kr:
+                if provisional is not None and provisional.provider != res.provider and has_jp:
+                    res.detail = f"{res.detail} [upgraded from {provisional.provider} for JP original]"
+                return res
+            if provisional is None:
+                provisional = res
+
+        if provisional is not None:
+            last_provider = self.cfg.providers[-1] if self.cfg.providers else ""
+            if self.cfg.prefer_japanese_script and last_provider and provisional.provider != last_provider:
+                provisional.detail = (
+                    f"{provisional.detail} [checked through {last_provider}, no JP original found]"
                 )
-                if release is not None:
-                    rel_id = str(release.get("id") or "")
-                    rel_title = str(release.get("title") or "").strip()
-                    rel_date = str(release.get("date") or "").strip()
-                    rel_ac = release.get("artist-credit") or []
-                    rel_aa, rel_ar_en, jp_st, jp_dt = self._format_mb_artist_credit(rel_ac)
-                    tags: dict[str, list[str]] = {}
-                    if rel_title:
-                        tags["ALBUM"] = [rel_title]
-                    if rel_aa:
-                        tags["ALBUMARTIST"] = [rel_aa]
-                    if rel_ar_en:
-                        tags["ARTIST"] = [rel_ar_en]
-                    if rel_date:
-                        tags["DATE"] = [rel_date]
-                    media = release.get("media") or []
-                    if media:
-                        tags["DISCTOTAL"] = [str(len(media))]
-                    if hint.disc_num is not None:
-                        tags["DISCNUMBER"] = [str(hint.disc_num)]
-                    if rel_id:
-                        tags["MUSICBRAINZ_ALBUMID"] = [rel_id]
-                    if "ALBUM" in tags and ("ALBUMARTIST" in tags or "ARTIST" in tags):
-                        return TrackLookupResult(
-                            provider="musicbrainz",
-                            tags=tags,
-                            score=0.9,
-                            release_id=rel_id,
-                            detail=f"MusicBrainz release {rel_id} (disc image)",
-                            jp_artist_status=jp_st,
-                            jp_artist_detail=jp_dt,
-                        )
+            return provisional
+
         return TrackLookupResult(
             provider="not_found",
             detail=f"no disc image match across {','.join(self.cfg.providers)} (hints: {hint.summary()})",
         )
+
+    def _lookup_disc_image_musicbrainz(
+        self, hint: TrackHints, album_hint: str, artist_hint: str | None
+    ) -> TrackLookupResult | None:
+        release = self._search_best_mb_release(
+            album=album_hint,
+            artist=artist_hint,
+            date_hint=hint.date,
+            expected_track_count=0,
+        )
+        if release is None:
+            return None
+        rel_id = str(release.get("id") or "")
+        rel_title = str(release.get("title") or "").strip()
+        rel_date = str(release.get("date") or "").strip()
+        rel_ac = release.get("artist-credit") or []
+        rel_aa, rel_ar_en, jp_st, jp_dt = self._format_mb_artist_credit(rel_ac)
+        tags: dict[str, list[str]] = {}
+        if rel_title:
+            tags["ALBUM"] = [rel_title]
+        if rel_aa:
+            tags["ALBUMARTIST"] = [rel_aa]
+        if rel_ar_en:
+            tags["ARTIST"] = [rel_ar_en]
+        if rel_date:
+            tags["DATE"] = [rel_date]
+        media = release.get("media") or []
+        if media:
+            tags["DISCTOTAL"] = [str(len(media))]
+        if hint.disc_num is not None:
+            tags["DISCNUMBER"] = [str(hint.disc_num)]
+        if rel_id:
+            tags["MUSICBRAINZ_ALBUMID"] = [rel_id]
+        if "ALBUM" in tags and ("ALBUMARTIST" in tags or "ARTIST" in tags):
+            return TrackLookupResult(
+                provider="musicbrainz",
+                tags=tags,
+                score=0.9,
+                release_id=rel_id,
+                detail=f"MusicBrainz release {rel_id} (disc image)",
+                jp_artist_status=jp_st,
+                jp_artist_detail=jp_dt,
+            )
+        return None
+
+    def _lookup_disc_image_itunes(
+        self, hint: TrackHints, album_hint: str, artist_hint: str | None
+    ) -> TrackLookupResult | None:
+        countries = self._ordered_itunes_countries([hint])
+        provisional: TrackLookupResult | None = None
+        for country in countries:
+            best = self._search_best_itunes_album(
+                album=album_hint,
+                artist=artist_hint,
+                date_hint=hint.date,
+                expected_track_count=0,
+                country=country,
+            )
+            if best is None:
+                continue
+            col_id = str(best.get("collectionId") or "")
+            raw_album = _strip_itunes_suffix(str(best.get("collectionName") or "").strip())
+            raw_artist = str(best.get("artistName") or "").strip()
+            raw_date = str(best.get("releaseDate") or "").strip()[:10]
+            artist_id = str(best.get("artistId") or "") or None
+            if not raw_album or not raw_artist:
+                continue
+            aa, ar, jp_st, jp_dt = self._resolve_itunes_artist_names(raw_artist, artist_id, country)
+            tags: dict[str, list[str]] = {
+                "ALBUM": [raw_album],
+                "ALBUMARTIST": [aa],
+                "ARTIST": [ar],
+            }
+            if raw_date:
+                tags["DATE"] = [raw_date]
+            if hint.disc_num is not None:
+                tags["DISCNUMBER"] = [str(hint.disc_num)]
+            res = TrackLookupResult(
+                provider="itunes",
+                tags=tags,
+                score=0.9,
+                release_id=col_id,
+                detail=f"iTunes({country}) album {col_id} (disc image)",
+                jp_artist_status=jp_st,
+                jp_artist_detail=jp_dt,
+            )
+            if _result_has_jp_original(res) or _result_has_hangul(res) or not self.cfg.prefer_japanese_script:
+                return res
+            if provisional is None:
+                provisional = res
+        return provisional
+
+    def _lookup_disc_image_discogs(
+        self, hint: TrackHints, album_hint: str, artist_hint: str | None
+    ) -> TrackLookupResult | None:
+        params: dict[str, str] = {"type": "release", "release_title": album_hint, "per_page": "5"}
+        if artist_hint:
+            params["artist"] = artist_hint
+        url = f"{self.DISCOGS_BASE}/database/search?{urllib.parse.urlencode(params)}"
+        data = self._get_json("discogs", url, extra_headers=self._discogs_headers())
+        results = (data or {}).get("results") or []
+        if not results:
+            return None
+        best = max(
+            results,
+            key=lambda it: (
+                (25.0 if self.cfg.prefer_japanese_script and has_japanese_script(str(it.get("title") or "")) else 0.0)
+                + (15.0 if self.cfg.prefer_japanese_script and str(it.get("country") or "").lower() == "japan" else 0.0)
+                + _similarity(f"{artist_hint or ''} {album_hint}".strip(), str(it.get("title") or "")) * 100.0
+            ),
+        )
+        rel_id = best.get("id")
+        if not rel_id:
+            return None
+        detail = self._get_json(
+            "discogs", f"{self.DISCOGS_BASE}/releases/{rel_id}", extra_headers=self._discogs_headers()
+        )
+        if not detail:
+            return None
+        rel_title = str(detail.get("title") or "").strip()
+        rel_date = str(detail.get("released") or detail.get("year") or "").strip()
+        artists_raw = detail.get("artists") or []
+        raw_artist = ", ".join(
+            re.sub(r"\s*\(\d+\)\s*$", "", str(a.get("name") or "")).strip()
+            for a in artists_raw
+            if a.get("name")
+        ).strip()
+        if not rel_title or not raw_artist:
+            return None
+        aa, ar, jp_st, jp_dt = raw_artist, raw_artist, "not_applicable", ""
+        if self.cfg.normalize_japanese_artist:
+            upd, jp_st, jp_dt = self.apply_japanese_artist_rule(
+                {"ALBUMARTIST": [raw_artist], "ARTIST": [raw_artist]}
+            )
+            aa = extract_first(upd, "ALBUMARTIST") or raw_artist
+            ar = extract_first(upd, "ARTIST") or raw_artist
+        tags: dict[str, list[str]] = {"ALBUM": [rel_title], "ALBUMARTIST": [aa], "ARTIST": [ar]}
+        if rel_date:
+            tags["DATE"] = [rel_date]
+        if hint.disc_num is not None:
+            tags["DISCNUMBER"] = [str(hint.disc_num)]
+        return TrackLookupResult(
+            provider="discogs",
+            tags=tags,
+            score=0.85,
+            release_id=str(rel_id),
+            detail=f"Discogs release {rel_id} (disc image)",
+            jp_artist_status=jp_st,
+            jp_artist_detail=jp_dt,
+        )
+
+    # --- iTunes (Apple Music) provider ---
+
+    def _ordered_itunes_countries(self, hints_list: list[TrackHints]) -> list[str]:
+        countries = [c.upper() for c in self.cfg.itunes_countries if c.strip()] or ["JP", "KR"]
+        any_hangul = any(
+            has_hangul(x)
+            for h in hints_list
+            for x in (h.albumartist, h.artist, h.album, h.title)
+            if x
+        )
+        if any_hangul and "KR" in countries:
+            return ["KR", *[c for c in countries if c != "KR"]]
+        return countries
+
+    def _itunes_lookup_us_artist_name(self, artist_id: str) -> str | None:
+        if artist_id in self._itunes_artist_us_cache:
+            return self._itunes_artist_us_cache[artist_id]
+        url = f"{self.ITUNES_BASE}/lookup?id={urllib.parse.quote(artist_id)}&country=US&lang=en_us"
+        data = self._get_json("itunes", url)
+        results = (data or {}).get("results") or []
+        us_name: str | None = None
+        if results:
+            cand = str(results[0].get("artistName") or "").strip()
+            if cand and is_latin_only(cand):
+                us_name = cand
+        self._itunes_artist_us_cache[artist_id] = us_name
+        return us_name
+
+    def _resolve_itunes_artist_names(
+        self,
+        raw_artist: str,
+        artist_id: str | None,
+        country: str,
+    ) -> tuple[str, str, str, str]:
+        """Resolve (ALBUMARTIST, ARTIST, jp_status, jp_detail) for an iTunes result.
+
+        Uses MusicBrainz Japanese artist aliases first, falling back to Apple Music US storefront
+        for the same artistId when a Japanese artist isn't resolved via MusicBrainz.
+        """
+        if not self.cfg.normalize_japanese_artist or not raw_artist:
+            return raw_artist, raw_artist, "not_applicable", ""
+
+        if has_hangul(raw_artist):
+            return raw_artist, raw_artist, "not_applicable", "Korean Hangul artist"
+
+        base = {"ALBUMARTIST": [raw_artist], "ARTIST": [raw_artist]}
+        upd, jp_st, jp_dt = self.apply_japanese_artist_rule(base)
+        aa = extract_first(upd, "ALBUMARTIST") or raw_artist
+        ar = extract_first(upd, "ARTIST") or raw_artist
+
+        # Fallback: if Japanese script artist wasn't resolved via MusicBrainz, query iTunes US storefront by artistId
+        if (
+            jp_st == "unresolved"
+            and artist_id
+            and country == "JP"
+            and has_japanese_script(raw_artist)
+            and not is_latin_only(ar)
+        ):
+            us_name = self._itunes_lookup_us_artist_name(artist_id)
+            if us_name:
+                return (
+                    raw_artist,
+                    us_name,
+                    "applied",
+                    f"ALBUMARTIST={raw_artist!r}, ARTIST={us_name!r} (via iTunes US)",
+                )
+
+        return aa, ar, jp_st, jp_dt
+
+    def _search_best_itunes_album(
+        self,
+        album: str,
+        artist: str | None,
+        date_hint: str | None,
+        expected_track_count: int,
+        country: str,
+    ) -> dict[str, Any] | None:
+        lang = _ITUNES_LANG_MAP.get(country, "en_us")
+        term = f"{artist} {album}".strip() if artist else album
+        params = urllib.parse.urlencode(
+            {
+                "term": term,
+                "media": "music",
+                "entity": "album",
+                "country": country,
+                "lang": lang,
+                "limit": "10",
+            }
+        )
+        data = self._get_json("itunes", f"{self.ITUNES_BASE}/search?{params}")
+        results = [
+            r for r in ((data or {}).get("results") or []) if r.get("wrapperType") == "collection"
+        ]
+        # Retry with album-only term if artist+album returned nothing
+        if not results and artist:
+            params2 = urllib.parse.urlencode(
+                {
+                    "term": album,
+                    "media": "music",
+                    "entity": "album",
+                    "country": country,
+                    "lang": lang,
+                    "limit": "10",
+                }
+            )
+            data = self._get_json("itunes", f"{self.ITUNES_BASE}/search?{params2}")
+            results = [
+                r
+                for r in ((data or {}).get("results") or [])
+                if r.get("wrapperType") == "collection"
+            ]
+        if not results:
+            return None
+
+        def _score_album(item: dict[str, Any]) -> tuple[float, float]:
+            col_name = _strip_itunes_suffix(str(item.get("collectionName") or ""))
+            art_name = str(item.get("artistName") or "")
+            alb_sim = _similarity(album, col_name)
+            art_sim = _similarity(artist, art_name) if artist else 0.7
+            # Allow matching romanized/English artist against JP native artist via strong album title match
+            if artist and has_japanese_script(art_name) and not has_japanese_script(artist):
+                base_sim = alb_sim * 0.85 + max(art_sim, 0.5) * 0.15
+            else:
+                base_sim = alb_sim * 0.7 + art_sim * 0.3
+
+            bonus = 0.0
+            if self.cfg.prefer_japanese_script and country == "JP":
+                if has_japanese_script(col_name) or has_japanese_script(art_name):
+                    bonus += 0.20
+            if date_hint and str(item.get("releaseDate") or "").startswith(date_hint[:4]):
+                bonus += 0.10
+            if expected_track_count > 0 and int(item.get("trackCount") or 0) == expected_track_count:
+                bonus += 0.12
+            return (base_sim + bonus, base_sim)
+
+        best = max(results, key=_score_album)
+        _, raw_sim = _score_album(best)
+        if raw_sim < self.cfg.min_match_score:
+            return None
+        return best
+
+    def _fetch_itunes_collection_tracks(self, collection_id: str, country: str) -> list[dict[str, Any]]:
+        cache_key = (country, collection_id)
+        if cache_key in self._itunes_collection_cache:
+            return self._itunes_collection_cache[cache_key]
+        lang = _ITUNES_LANG_MAP.get(country, "en_us")
+        params = urllib.parse.urlencode(
+            {"id": collection_id, "entity": "song", "country": country, "lang": lang, "limit": "200"}
+        )
+        data = self._get_json("itunes", f"{self.ITUNES_BASE}/lookup?{params}")
+        tracks = [
+            r
+            for r in ((data or {}).get("results") or [])
+            if r.get("wrapperType") == "track" and r.get("kind", "song") == "song"
+        ]
+        self._itunes_collection_cache[cache_key] = tracks
+        return tracks
+
+    def _lookup_folder_itunes(
+        self,
+        hints_list: list[TrackHints],
+    ) -> dict[Path, TrackLookupResult]:
+        countries = self._ordered_itunes_countries(hints_list)
+        album_hint = next((h.album for h in hints_list if h.album), None)
+        artist_hint = next(
+            (h.albumartist or h.artist for h in hints_list if (h.albumartist or h.artist)), None
+        )
+        date_hint = next((h.date for h in hints_list if h.date), None)
+
+        final_matched: dict[Path, TrackLookupResult] = {}
+        provisional_matched: dict[Path, TrackLookupResult] = {}
+
+        if album_hint:
+            for country in countries:
+                pending = [h for h in hints_list if h.source not in final_matched]
+                if not pending:
+                    break
+                best_album = self._search_best_itunes_album(
+                    album=album_hint,
+                    artist=artist_hint,
+                    date_hint=date_hint,
+                    expected_track_count=len(hints_list),
+                    country=country,
+                )
+                if best_album is None:
+                    continue
+                col_id = str(best_album.get("collectionId") or "")
+                if not col_id:
+                    continue
+                tracks = self._fetch_itunes_collection_tracks(col_id, country)
+                if not tracks:
+                    continue
+                matched = self._match_hints_to_itunes_tracks(
+                    pending, best_album, tracks, country, total_folder_tracks=len(hints_list)
+                )
+                for path, res in matched.items():
+                    if (
+                        not self.cfg.prefer_japanese_script
+                        or _result_has_jp_original(res)
+                        or _result_has_hangul(res)
+                    ):
+                        final_matched[path] = res
+                    elif path not in provisional_matched:
+                        provisional_matched[path] = res
+
+        # Merge provisional album matches before single-track song fallback
+        combined: dict[Path, TrackLookupResult] = dict(final_matched)
+        for path, res in provisional_matched.items():
+            combined.setdefault(path, res)
+
+        # Single-track fallback for lone files without album folder match
+        for h in hints_list:
+            if h.source in combined or not h.title:
+                continue
+            song_res = self._lookup_single_itunes_song(h, countries)
+            if song_res is not None:
+                combined[h.source] = song_res
+
+        return combined
+
+    def _match_hints_to_itunes_tracks(
+        self,
+        hints_list: list[TrackHints],
+        album_obj: dict[str, Any],
+        tracks: list[dict[str, Any]],
+        country: str,
+        total_folder_tracks: int,
+    ) -> dict[Path, TrackLookupResult]:
+        col_id = str(album_obj.get("collectionId") or "")
+        alb_title = _strip_itunes_suffix(str(album_obj.get("collectionName") or "").strip())
+        alb_artist_raw = str(album_obj.get("artistName") or "").strip()
+        alb_artist_id = str(album_obj.get("artistId") or "") or None
+        alb_date = str(album_obj.get("releaseDate") or "").strip()[:10]
+        alb_genre = str(album_obj.get("primaryGenreName") or "").strip()
+
+        rel_aa, rel_ar_en, rel_jp_st, rel_jp_dt = self._resolve_itunes_artist_names(
+            alb_artist_raw, alb_artist_id, country
+        )
+
+        matched: dict[Path, TrackLookupResult] = {}
+        used: set[int] = set()
+
+        for hint in hints_list:
+            best_idx: int | None = None
+            best_score = 0.0
+            for idx, tr in enumerate(tracks):
+                if idx in used:
+                    continue
+                tr_title = str(tr.get("trackName") or "").strip()
+                tr_num = int(tr.get("trackNumber") or 0)
+                d_num = int(tr.get("discNumber") or 1)
+                title_sim = _similarity(hint.title or "", tr_title) if hint.title else 0.0
+                pos_match = (
+                    hint.track_num is not None
+                    and hint.track_num == tr_num
+                    and (hint.disc_num is None or hint.disc_num == d_num)
+                )
+
+                if pos_match and title_sim >= 0.45:
+                    score = 0.7 + 0.3 * title_sim
+                elif pos_match and not hint.title:
+                    score = 0.78
+                elif pos_match and total_folder_tracks == len(tracks):
+                    score = 0.75 + 0.25 * title_sim
+                elif title_sim >= self.cfg.min_match_score:
+                    score = title_sim
+                else:
+                    score = 0.0
+
+                if score > best_score:
+                    best_score = score
+                    best_idx = idx
+
+            if best_idx is None or best_score < self.cfg.min_match_score:
+                continue
+
+            used.add(best_idx)
+            tr = tracks[best_idx]
+            tr_title = str(tr.get("trackName") or "").strip()
+            tr_artist_raw = str(tr.get("artistName") or alb_artist_raw).strip()
+            tr_artist_id = str(tr.get("artistId") or alb_artist_id or "") or None
+            tr_num = int(tr.get("trackNumber") or 0)
+            tr_tot = int(tr.get("trackCount") or 0)
+            d_num = int(tr.get("discNumber") or 1)
+            d_tot = int(tr.get("discCount") or 1)
+            tr_date = str(tr.get("releaseDate") or alb_date).strip()[:10]
+            tr_genre = str(tr.get("primaryGenreName") or alb_genre).strip()
+
+            if _norm_compare(tr_artist_raw) == _norm_compare(alb_artist_raw):
+                tr_aa, tr_ar_en, jp_st, jp_dt = rel_aa, rel_ar_en, rel_jp_st, rel_jp_dt
+            else:
+                tr_aa, tr_ar_en, jp_st, jp_dt = self._resolve_itunes_artist_names(
+                    tr_artist_raw, tr_artist_id, country
+                )
+
+            tags: dict[str, list[str]] = {}
+            if tr_title:
+                tags["TITLE"] = [tr_title]
+            if alb_title:
+                tags["ALBUM"] = [alb_title]
+            if rel_aa or tr_aa:
+                tags["ALBUMARTIST"] = [rel_aa or tr_aa]
+            if tr_ar_en or rel_ar_en:
+                tags["ARTIST"] = [tr_ar_en or rel_ar_en]
+            if tr_date:
+                tags["DATE"] = [tr_date]
+            if tr_num > 0:
+                tags["TRACKNUMBER"] = [str(tr_num)]
+            if tr_tot > 0:
+                tags["TRACKTOTAL"] = [str(tr_tot)]
+            if d_num > 0:
+                tags["DISCNUMBER"] = [str(d_num)]
+            if d_tot > 0:
+                tags["DISCTOTAL"] = [str(d_tot)]
+            if tr_genre:
+                tags["GENRE"] = [tr_genre]
+
+            matched[hint.source] = TrackLookupResult(
+                provider="itunes",
+                tags=tags,
+                score=round(best_score, 3),
+                release_id=col_id,
+                detail=f"iTunes({country}) collection {col_id} (score={best_score:.2f})",
+                jp_artist_status=jp_st,
+                jp_artist_detail=jp_dt,
+            )
+
+        return matched
+
+    def _lookup_single_itunes_song(
+        self, hint: TrackHints, countries: list[str]
+    ) -> TrackLookupResult | None:
+        if not hint.title:
+            return None
+        artist_q = hint.artist or hint.albumartist
+        term = f"{artist_q} {hint.title}".strip() if artist_q else hint.title
+        provisional: TrackLookupResult | None = None
+
+        for country in countries:
+            lang = _ITUNES_LANG_MAP.get(country, "en_us")
+            params = urllib.parse.urlencode(
+                {
+                    "term": term,
+                    "media": "music",
+                    "entity": "song",
+                    "country": country,
+                    "lang": lang,
+                    "limit": "5",
+                }
+            )
+            data = self._get_json("itunes", f"{self.ITUNES_BASE}/search?{params}")
+            songs = [
+                r
+                for r in ((data or {}).get("results") or [])
+                if r.get("wrapperType") == "track"
+            ]
+            if not songs:
+                continue
+
+            best = max(
+                songs,
+                key=lambda s: (
+                    _similarity(hint.title or "", str(s.get("trackName") or ""))
+                    + (
+                        0.2
+                        if self.cfg.prefer_japanese_script
+                        and has_japanese_script(str(s.get("trackName") or ""))
+                        else 0.0
+                    )
+                ),
+            )
+            sim = _similarity(hint.title or "", str(best.get("trackName") or ""))
+            if sim < self.cfg.min_match_score:
+                continue
+
+            tr_title = str(best.get("trackName") or "").strip()
+            alb_title = _strip_itunes_suffix(str(best.get("collectionName") or "").strip())
+            art_raw = str(best.get("artistName") or "").strip()
+            art_id = str(best.get("artistId") or "") or None
+            tr_date = str(best.get("releaseDate") or "").strip()[:10]
+            tr_num = int(best.get("trackNumber") or hint.track_num or 0)
+            tr_tot = int(best.get("trackCount") or 0)
+            d_num = int(best.get("discNumber") or 1)
+            d_tot = int(best.get("discCount") or 1)
+            if not tr_title or not alb_title or not art_raw or tr_num <= 0:
+                continue
+
+            aa, ar_en, jp_st, jp_dt = self._resolve_itunes_artist_names(art_raw, art_id, country)
+            tags: dict[str, list[str]] = {
+                "TITLE": [tr_title],
+                "ALBUM": [alb_title],
+                "ALBUMARTIST": [aa],
+                "ARTIST": [ar_en],
+                "TRACKNUMBER": [str(tr_num)],
+                "DISCNUMBER": [str(d_num)],
+                "DISCTOTAL": [str(d_tot)],
+            }
+            if tr_tot > 0:
+                tags["TRACKTOTAL"] = [str(tr_tot)]
+            if tr_date:
+                tags["DATE"] = [tr_date]
+            if best.get("primaryGenreName"):
+                tags["GENRE"] = [str(best["primaryGenreName"]).strip()]
+
+            res = TrackLookupResult(
+                provider="itunes",
+                tags=tags,
+                score=round(sim, 3),
+                release_id=str(best.get("collectionId") or ""),
+                detail=f"iTunes({country}) track {best.get('trackId')} (score={sim:.2f})",
+                jp_artist_status=jp_st,
+                jp_artist_detail=jp_dt,
+            )
+            if not self.cfg.prefer_japanese_script or _result_has_jp_original(res) or _result_has_hangul(res):
+                return res
+            if provisional is None:
+                provisional = res
+
+        return provisional
 
     # --- MusicBrainz provider ---
 

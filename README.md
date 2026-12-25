@@ -25,13 +25,13 @@
 - **날짜 부분 표기**: `YYYY-MM-DD` → `[YYYY.MM.DD] Album`, `YYYY-MM` → `[YYYY.MM] Album`, `YYYY` → `[YYYY] Album`, 없음 → `Album`.
 - **동반 파일(Sidecar)**: `.lrc`/`.srt`/`.vtt` 가사는 바뀐 파일명에 맞춰 리네임, 커버 이미지/`.cue`/`.log`는 앨범 폴더로 동반 복사·이동.
 
-### 3. 누락 태그 온라인 자동 보완 (MusicBrainz / Discogs) & 일본어·일본 아티스트 규칙
-- 핵심 태그(`ARTIST`/`ALBUMARTIST`, `ALBUM`, `TITLE`, `TRACKNUMBER`)가 없는 파일은 **폴더명과 파일명에서 힌트를 추출**해 **MusicBrainz → Discogs** 순서로 자동 조회합니다.
-  - MusicBrainz는 별도 API 키 없이 바로 동작하며(초당 1요청 레이트 리밋 및 재시도 자동 적용), Discogs 폴백은 `DISCOGS_TOKEN` 환경변수 또는 `config.toml`의 `lookup.discogs_token`을 설정하면 활성화됩니다.
-- **일본어 원문 우선**: 일본 발매(`JP`) 또는 일본어 스크립트(`Jpan`) 릴리스가 있으면 영문/로마자 번역판보다 **일본어 원문 앨범명·곡명**을 우선 반영합니다.
+### 3. 누락 태그 온라인 자동 보완 (iTunes → Discogs → MusicBrainz) & 일본어·일본 아티스트 규칙
+- 핵심 태그(`ARTIST`/`ALBUMARTIST`, `ALBUM`, `TITLE`, `TRACKNUMBER`)가 없는 파일은 **폴더명과 파일명에서 힌트를 추출**해 **iTunes (Apple Music JP/KR) → Discogs → MusicBrainz** 순서로 자동 조회합니다.
+  - **iTunes (JP/KR)** 및 **MusicBrainz**는 별도 API 키 없이 무료로 동작하며, **Discogs**는 `DISCOGS_TOKEN` 환경변수 또는 `config.toml`의 `lookup.discogs_token`을 설정하면 활성화됩니다.
+  - **일본어 원문 끝까지 검증**: 앞선 소스(iTunes/Discogs)에서 영문/로마자 결과만 나온 경우 바로 확정하지 않고 **마지막 MusicBrainz까지 모두 확인**해 일본어 원문 릴리스가 있으면 원문으로 업그레이드하고, 없으면 최우선 소스(iTunes → Discogs → MusicBrainz 순)의 결과를 최종 반영합니다. (한국어 한글 앨범은 iTunes KR에서 즉시 매칭됩니다.)
 - **일본인 아티스트 표기 규칙**:
   - `ALBUMARTIST` = **한자 / 일본어 원문** (예: `米津玄師`, `宇多田ヒカル`, `椎名林檎`)
-  - `ARTIST` = **영문 표기** (예: `Kenshi Yonezu`, `Hikaru Utada`, `Sheena Ringo`)
+  - `ARTIST` = **영문 표기** (예: `Kenshi Yonezu`, `Hikaru Utada`, `Sheena Ringo` — MusicBrainz 별칭 우선, 미등록 아티스트는 Apple Music US 스토어 `artistId`로 자동 보완)
   - 한국 아티스트(한글/`KR`)나 비일본 아티스트에는 적용되지 않습니다.
 - **조회 실패 시 ReplayGain만 반영**: 파일명·폴더명으로도 태그를 찾지 못하면 파일명과 태그는 건드리지 않고 **ReplayGain만 반영**합니다.
   - `move` 모드: 원본 위치에서 제자리 ReplayGain 적용
@@ -44,9 +44,9 @@
 ### 5. 단계별 반영 결과 상세 로그 & JSON 리포트
 - `--log-file`과 `--report`에 각 파일이 **어느 단계까지 반영되었는지** 명확히 기록합니다:
   - `action_level`: `full` (태그+경로+ReplayGain 전체 반영) / `replaygain_only` (태그 미발견 → ReplayGain만 반영) / `tag_and_path_only` / `unchanged` / `error`
-  - `tag_source`: `existing` / `musicbrainz` / `discogs` / `not_found`
+  - `tag_source`: `existing` / `itunes` / `discogs` / `musicbrainz` / `not_found`
   - `jp_artist_status`: `applied` / `already_compliant` / `unresolved` / `not_applicable`
-  - `replaygain_status`: `applied` / `skipped` / `would_apply` / `error`
+  - `replaygain_status`: `applied` / `skipped` / `would_apply` / `unsupported` / `error`
 
 ---
 

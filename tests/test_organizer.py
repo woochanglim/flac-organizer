@@ -961,3 +961,284 @@ def test_multidisc_conditional_disc_subdir_vs_flat(tmp_path: Path) -> None:
     assert all(t.status == "unchanged" for t in rerun1.tracks)
     assert all(r.status == "skipped" for r in rerun1.replaygain)
 
+
+def test_itunes_jp_immediate_hit_and_us_artist_fallback(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+
+    _make_real_flac(inbox / "Kenshi Yonezu - STRAY SHEEP" / "01 - Campanella.flac", {})
+
+    called_urls: list[str] = []
+
+    def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        called_urls.append(url)
+        if "itunes.apple.com/search" in url and "entity=album" in url and "country=JP" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 1522949576,
+                        "artistId": 506704894,
+                        "artistName": "米津玄師",
+                        "collectionName": "STRAY SHEEP - Single",
+                        "trackCount": 1,
+                        "releaseDate": "2020-08-05T07:00:00Z",
+                        "primaryGenreName": "J-Pop",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=1522949576" in url:
+            return {
+                "resultCount": 2,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 1522949576},
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "カムパネルラ",
+                        "artistName": "米津玄師",
+                        "artistId": 506704894,
+                        "trackNumber": 1,
+                        "trackCount": 1,
+                        "discNumber": 1,
+                        "discCount": 1,
+                        "releaseDate": "2020-08-05T07:00:00Z",
+                        "primaryGenreName": "J-Pop",
+                    },
+                ],
+            }
+        # MusicBrainz has no artist record -> triggers iTunes US storefront fallback!
+        if "musicbrainz.org/ws/2/artist" in url:
+            return {"artists": []}
+        if "itunes.apple.com/lookup" in url and "id=506704894" in url and "country=US" in url:
+            return {"resultCount": 1, "results": [{"artistId": 506704894, "artistName": "Kenshi Yonezu"}]}
+        raise AssertionError(f"Unexpected URL (should NOT call Discogs or MB release): {url}")
+
+    cfg = OrganizerConfig(mode="copy")
+    assert cfg.lookup.providers == ["itunes", "discogs", "musicbrainz"]
+    report = organize_library(inbox, library, cfg, lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_http))
+
+    assert not report.errors
+    out = library / "米津玄師" / "[2020.08.05] STRAY SHEEP [16Bit-44.1kHz]" / "01. カムパネルラ.flac"
+    assert out.is_file()
+    audio = FLAC(out)
+    assert audio["ALBUM"] == ["STRAY SHEEP"]  # Apple Music " - Single" suffix stripped!
+    assert audio["ALBUMARTIST"] == ["米津玄師"]
+    assert audio["ARTIST"] == ["Kenshi Yonezu"]  # Resolved via iTunes US fallback!
+    assert audio["GENRE"] == ["J-Pop"]
+    assert report.summary_counts()["tag_source_itunes"] == 1
+    assert report.summary_counts()["jp_artist_applied"] == 1
+    assert not any("discogs.com" in u for u in called_urls)
+    assert not any("musicbrainz.org/ws/2/release" in u for u in called_urls)
+
+
+def test_non_jp_itunes_checks_through_musicbrainz_and_upgrades_to_jp_original(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+
+    _make_real_flac(inbox / "Kenshi Yonezu - STRAY SHEEP" / "01 - Campanella.flac", {})
+
+    called_providers: list[str] = []
+
+    def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        if "itunes.apple.com/search" in url and "entity=album" in url:
+            called_providers.append("itunes")
+            # iTunes only returns romanized/English metadata (NO Japanese script!)
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 777,
+                        "artistId": 888,
+                        "artistName": "Kenshi Yonezu",
+                        "collectionName": "STRAY SHEEP",
+                        "trackCount": 1,
+                        "releaseDate": "2020-08-05T07:00:00Z",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=777" in url:
+            return {
+                "resultCount": 2,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 777},
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "Campanella",
+                        "artistName": "Kenshi Yonezu",
+                        "trackNumber": 1,
+                        "trackCount": 1,
+                        "discNumber": 1,
+                        "discCount": 1,
+                    },
+                ],
+            }
+        if "api.discogs.com" in url:
+            called_providers.append("discogs")
+            return {"results": []}
+        if "musicbrainz.org/ws/2/release/?" in url:
+            called_providers.append("musicbrainz")
+            return {
+                "releases": [
+                    {
+                        "id": "mb-rel-jp",
+                        "score": 98,
+                        "title": "STRAY SHEEP",
+                        "country": "JP",
+                        "date": "2020-08-05",
+                        "track-count": 1,
+                        "text-representation": {"script": "Jpan"},
+                        "artist-credit": [{"name": "米津玄師", "artist": {"id": "art-yonezu", "name": "米津玄師"}}],
+                    }
+                ]
+            }
+        if "musicbrainz.org/ws/2/release/mb-rel-jp" in url:
+            return {
+                "id": "mb-rel-jp",
+                "title": "STRAY SHEEP",
+                "date": "2020-08-05",
+                "artist-credit": [{"name": "米津玄師", "artist": {"id": "art-yonezu", "name": "米津玄師"}}],
+                "media": [
+                    {
+                        "position": 1,
+                        "track-count": 1,
+                        "tracks": [{"position": 1, "title": "カムパネルラ", "recording": {"id": "rec-1", "title": "カムパネルラ"}}],
+                    }
+                ],
+            }
+        if "musicbrainz.org/ws/2/artist/art-yonezu" in url:
+            return {
+                "id": "art-yonezu",
+                "name": "米津玄師",
+                "country": "JP",
+                "aliases": [{"name": "Kenshi Yonezu", "locale": "en", "primary": True}],
+            }
+        if "musicbrainz.org/ws/2/artist/?" in url:
+            # During iTunes non-JP provisional pass, simulate artist not yet resolved so iTunes stays non-JP
+            return {"artists": []}
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    cfg = OrganizerConfig(mode="copy")
+    report = organize_library(inbox, library, cfg, lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_http))
+
+    assert not report.errors
+    assert "itunes" in called_providers
+    assert "discogs" in called_providers
+    assert "musicbrainz" in called_providers
+    # Upgraded to MusicBrainz JP original!
+    out = library / "米津玄師" / "[2020.08.05] STRAY SHEEP [16Bit-44.1kHz]" / "01. カムパネルラ.flac"
+    assert out.is_file()
+    assert report.summary_counts()["tag_source_musicbrainz"] == 1
+    assert "upgraded from itunes for JP original" in report.tracks[0].lookup_detail
+
+
+def test_western_album_checks_all_providers_then_keeps_itunes_priority(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+
+    _make_real_flac(inbox / "Daft Punk - Discovery" / "01. One More Time.flac", {})
+
+    def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        if "itunes.apple.com/search" in url and "entity=album" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 555,
+                        "artistId": 666,
+                        "artistName": "Daft Punk",
+                        "collectionName": "Discovery",
+                        "trackCount": 1,
+                        "releaseDate": "2001-03-12T08:00:00Z",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=555" in url:
+            return {
+                "resultCount": 2,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 555},
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "One More Time",
+                        "artistName": "Daft Punk",
+                        "trackNumber": 1,
+                        "trackCount": 1,
+                        "discNumber": 1,
+                        "discCount": 1,
+                    },
+                ],
+            }
+        if "musicbrainz.org/ws/2/artist" in url:
+            return {"artists": [{"id": "dp", "score": 100, "name": "Daft Punk", "country": "FR"}]}
+        # Discogs & MusicBrainz release have no JP original
+        return {}
+
+    cfg = OrganizerConfig(mode="copy")
+    report = organize_library(inbox, library, cfg, lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_http))
+
+    assert not report.errors
+    out = library / "Daft Punk" / "[2001.03.12] Discovery [16Bit-44.1kHz]" / "01. One More Time.flac"
+    assert out.is_file()
+    assert report.summary_counts()["tag_source_itunes"] == 1
+    assert "checked through musicbrainz, no JP original found" in report.tracks[0].lookup_detail
+
+
+def test_korean_album_hits_itunes_kr_first_without_touching_discogs_or_mb(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+
+    _make_real_flac(inbox / "아이유 - LILAC" / "01. 라일락.flac", {})
+
+    called_urls: list[str] = []
+
+    def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        called_urls.append(url)
+        if "itunes.apple.com/search" in url and "country=KR" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 9001,
+                        "artistName": "아이유",
+                        "collectionName": "LILAC",
+                        "trackCount": 1,
+                        "releaseDate": "2021-03-25T07:00:00Z",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=9001" in url:
+            return {
+                "resultCount": 2,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 9001},
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "라일락",
+                        "artistName": "아이유",
+                        "trackNumber": 1,
+                        "trackCount": 1,
+                        "discNumber": 1,
+                        "discCount": 1,
+                    },
+                ],
+            }
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    cfg = OrganizerConfig(mode="copy")
+    report = organize_library(inbox, library, cfg, lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_http))
+
+    assert not report.errors
+    assert (library / "아이유" / "[2021.03.25] LILAC [16Bit-44.1kHz]" / "01. 라일락.flac").is_file()
+    assert report.summary_counts()["tag_source_itunes"] == 1
+    assert "country=KR" in called_urls[0]
+    assert len(called_urls) == 2  # Only KR search + KR lookup!
+
+

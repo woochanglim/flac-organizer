@@ -42,8 +42,11 @@ prune_unknown_tags = false
 [lookup]
 # 태그가 누락된 파일은 파일명·폴더명 기반으로 온라인 조회 활성화
 enabled = true
-# 조회 우선순위 (MusicBrainz는 무료/무인증, Discogs는 DISCOGS_TOKEN 환경변수 또는 아래 토큰 권장)
-providers = ["musicbrainz", "discogs"]
+# 조회 우선순위: iTunes(무료·무인증) -> Discogs(토큰 선택) -> MusicBrainz(무료·무인증)
+# 일본어 원문(JP)이 없는 결과만 나오면 마지막 MusicBrainz까지 모두 확인한 뒤 최종 반영합니다.
+providers = ["itunes", "discogs", "musicbrainz"]
+# iTunes 스토어 조회 순서 (일본 원문 우선 JP, 국내 음반용 KR; 한글 힌트 감지 시 KR 자동 우선)
+itunes_countries = ["JP", "KR"]
 # 일본 발매/일본어 곡은 영문/로마자 대신 일본어 원문(한자·가나) 릴리스를 우선 선택
 prefer_japanese_script = true
 # 일본인 아티스트 규칙: ALBUMARTIST = 한자/일본어 원문, ARTIST = 영문 표기

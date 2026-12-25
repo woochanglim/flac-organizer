@@ -149,8 +149,9 @@ class OrganizeReport:
             ),
             "action_unchanged": sum(1 for t in self.tracks if t.action_level == "unchanged"),
             "tag_source_existing": sum(1 for t in self.tracks if t.tag_source == "existing"),
-            "tag_source_musicbrainz": sum(1 for t in self.tracks if t.tag_source == "musicbrainz"),
+            "tag_source_itunes": sum(1 for t in self.tracks if t.tag_source == "itunes"),
             "tag_source_discogs": sum(1 for t in self.tracks if t.tag_source == "discogs"),
+            "tag_source_musicbrainz": sum(1 for t in self.tracks if t.tag_source == "musicbrainz"),
             "tag_source_not_found": sum(1 for t in self.tracks if t.tag_source == "not_found"),
             "jp_artist_applied": sum(1 for t in self.tracks if t.jp_artist_status == "applied"),
             "jp_artist_already_compliant": sum(
@@ -1052,7 +1053,7 @@ def organize_library(
     counts = report.summary_counts()
     logger.info(
         "Completed: total=%d full=%d tag+path=%d rg_only=%d unchanged=%d skipped=%d errors=%d "
-        "lookup(mb=%d,discogs=%d,miss=%d) jp_artist(applied=%d,compliant=%d,unresolved=%d) "
+        "lookup(itunes=%d,discogs=%d,mb=%d,miss=%d) jp_artist(applied=%d,compliant=%d,unresolved=%d) "
         "ignored_dirs=%d",
         counts["tracks_total"],
         counts["action_full"],
@@ -1061,8 +1062,9 @@ def organize_library(
         counts["action_unchanged"],
         counts["tracks_skipped"],
         counts["tracks_error"],
-        counts["tag_source_musicbrainz"],
+        counts["tag_source_itunes"],
         counts["tag_source_discogs"],
+        counts["tag_source_musicbrainz"],
         counts["tag_source_not_found"],
         counts["jp_artist_applied"],
         counts["jp_artist_already_compliant"],

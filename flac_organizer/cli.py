@@ -98,12 +98,17 @@ def build_parser() -> argparse.ArgumentParser:
     lookup_group.add_argument(
         "--no-online-lookup",
         action="store_true",
-        help="Disable MusicBrainz/Discogs online lookup and Japanese artist resolution.",
+        help="Disable iTunes/Discogs/MusicBrainz online lookup and Japanese artist resolution.",
     )
     lookup_group.add_argument(
         "--providers",
         default=None,
-        help="Comma-separated lookup provider order (default: musicbrainz,discogs).",
+        help="Comma-separated lookup provider order (default: itunes,discogs,musicbrainz).",
+    )
+    lookup_group.add_argument(
+        "--itunes-countries",
+        default=None,
+        help="Comma-separated iTunes storefront country codes (default: JP,KR).",
     )
     lookup_group.add_argument(
         "--discogs-token",
@@ -291,8 +296,8 @@ def _print_report(report: OrganizeReport, verbose: bool) -> None:
     )
     print(
         f"  Tag Sources     : existing={c['tag_source_existing']} | "
-        f"musicbrainz={c['tag_source_musicbrainz']} | discogs={c['tag_source_discogs']} | "
-        f"not_found={c['tag_source_not_found']}"
+        f"itunes={c['tag_source_itunes']} | discogs={c['tag_source_discogs']} | "
+        f"musicbrainz={c['tag_source_musicbrainz']} | not_found={c['tag_source_not_found']}"
     )
     print(
         f"  JP Artist Rule  : applied={c['jp_artist_applied']} | "
@@ -357,6 +362,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg.lookup.enabled = False
     if args.providers is not None:
         cfg.lookup.providers = [p.strip().lower() for p in args.providers.split(",") if p.strip()]
+    if args.itunes_countries is not None:
+        cfg.lookup.itunes_countries = [
+            c.strip().upper() for c in args.itunes_countries.split(",") if c.strip()
+        ]
     if args.discogs_token is not None:
         cfg.lookup.discogs_token = args.discogs_token
     if args.no_jp_artist_rule:

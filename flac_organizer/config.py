@@ -103,19 +103,23 @@ class NamingConfig:
 
 @dataclass
 class LookupConfig:
-    """Online metadata lookup (MusicBrainz / Discogs) and Japanese artist naming rules."""
+    """Online metadata lookup (iTunes / Discogs / MusicBrainz) and Japanese artist naming rules."""
 
     # Enable online lookup when core tags are missing (and Japanese artist resolution)
     enabled: bool = True
-    # Ordered list of metadata providers: "musicbrainz", "discogs"
-    providers: list[str] = field(default_factory=lambda: ["musicbrainz", "discogs"])
-    # Prefer native Japanese script (Kanji/Kana) over English/romanized titles for JP releases
+    # Ordered list of metadata providers: "itunes", "discogs", "musicbrainz"
+    providers: list[str] = field(default_factory=lambda: ["itunes", "discogs", "musicbrainz"])
+    # Storefronts queried for iTunes Search API (JP first for Japanese original script, KR for Korean releases)
+    itunes_countries: list[str] = field(default_factory=lambda: ["JP", "KR"])
+    # Prefer native Japanese script (Kanji/Kana) over English/romanized titles for JP releases.
+    # If an earlier provider returns only non-JP script, continue checking remaining providers
+    # through MusicBrainz before committing the final tags.
     prefer_japanese_script: bool = True
     # For Japanese artists: set ALBUMARTIST to Kanji/Japanese native name, ARTIST to English
     normalize_japanese_artist: bool = True
     # Optional Discogs Personal Access Token (falls back to DISCOGS_TOKEN env var)
     discogs_token: str | None = None
-    user_agent: str = "flac-organizer/1.3.0 (https://github.com/woochanglim/flac-organizer)"
+    user_agent: str = "flac-organizer/1.4.0 (https://github.com/woochanglim/flac-organizer)"
     timeout_seconds: float = 10.0
     rate_limit_seconds: float = 1.1
     max_retries: int = 2
@@ -203,9 +207,9 @@ class OrganizerConfig:
                 "(expected 'fullwidth' or 'underscore')"
             )
         for p in self.lookup.providers:
-            if p not in ("musicbrainz", "discogs"):
+            if p not in ("itunes", "discogs", "musicbrainz"):
                 raise ValueError(
-                    f"Invalid lookup.providers entry: {p!r} (expected 'musicbrainz' or 'discogs')"
+                    f"Invalid lookup.providers entry: {p!r} (expected 'itunes', 'discogs', or 'musicbrainz')"
                 )
         if not (0.0 <= self.lookup.min_match_score <= 1.0):
             raise ValueError("lookup.min_match_score must be between 0.0 and 1.0")
