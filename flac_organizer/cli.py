@@ -104,7 +104,12 @@ def build_parser() -> argparse.ArgumentParser:
     lookup_group.add_argument(
         "--force-lookup",
         action="store_true",
-        help="Force online metadata lookup (iTunes/Discogs/MusicBrainz) to refresh tags even when tags already exist.",
+        help="Search iTunes/Discogs/MusicBrainz even when tags already exist (enabled by default).",
+    )
+    lookup_group.add_argument(
+        "--missing-only",
+        action="store_true",
+        help="Only query iTunes/Discogs/MusicBrainz when tags are missing, garbled, or unreadable.",
     )
     lookup_group.add_argument(
         "--providers",
@@ -315,6 +320,11 @@ def _print_report(report: OrganizeReport, verbose: bool) -> None:
         f"itunes={c['tag_source_itunes']} | discogs={c['tag_source_discogs']} | "
         f"musicbrainz={c['tag_source_musicbrainz']} | not_found={c['tag_source_not_found']}"
     )
+    if c.get("tag_issue_garbled") or c.get("tag_issue_unreadable"):
+        print(
+            f"  Tag Recovery    : garbled={c['tag_issue_garbled']} | "
+            f"unreadable={c['tag_issue_unreadable']}"
+        )
     print(
         f"  JP Artist Rule  : applied={c['jp_artist_applied']} | "
         f"already_compliant={c['jp_artist_already_compliant']} | "
@@ -376,6 +386,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.no_online_lookup:
         cfg.lookup.enabled = False
+    if args.missing_only:
+        cfg.lookup.force_update = False
     if args.force_lookup:
         cfg.lookup.force_update = True
     if args.providers is not None:

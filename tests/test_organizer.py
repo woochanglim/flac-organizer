@@ -2342,3 +2342,276 @@ def test_filename_only_album_and_track_discovery_across_providers(tmp_path: Path
     assert (out_mb / "米津玄師" / "[2020.08.05] STRAY SHEEP [16Bit-44.1kHz]" / "01. カムパネルラ.flac").is_file()
     assert (out_mb / "米津玄師" / "[2020.08.05] STRAY SHEEP [16Bit-44.1kHz]" / "02. Flamingo.flac").is_file()
 
+
+def test_default_config_searches_online_for_normal_tags(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+
+    # Normal, complete tags (with romanized JP title & year-only date) — NO --force-lookup needed!
+    _make_real_flac(
+        inbox / "OldMusic" / "random_file.flac",
+        {
+            "artist": "Kenshi Yonezu",
+            "album": "STRAY SHEEP",
+            "date": "2020",
+            "tracknumber": "1",
+            "title": "Campanella",
+        },
+    )
+
+    def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        # Must search using clean TAG artist ('Kenshi Yonezu'), NOT parent folder 'OldMusic'!
+        assert "OldMusic" not in url
+        if "itunes.apple.com/search" in url and "STRAY" in url and "country=JP" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 9901,
+                        "artistId": 506704894,
+                        "artistName": "米津玄師",
+                        "collectionName": "STRAY SHEEP",
+                        "trackCount": 1,
+                        "releaseDate": "2020-08-05T07:00:00Z",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=9901" in url:
+            return {
+                "resultCount": 2,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 9901},
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "カムパネルラ",
+                        "artistName": "米津玄師",
+                        "artistId": 506704894,
+                        "trackNumber": 1,
+                        "trackCount": 1,
+                        "discNumber": 1,
+                        "discCount": 1,
+                    },
+                ],
+            }
+        if "musicbrainz.org/ws/2/artist" in url and "%E7%B1%B3%E6%B4%A5" in url:
+            return {
+                "artists": [
+                    {
+                        "id": "art-yonezu",
+                        "score": 100,
+                        "name": "米津玄師",
+                        "country": "JP",
+                        "aliases": [{"name": "Kenshi Yonezu", "locale": "en", "primary": True}],
+                    }
+                ]
+            }
+        return {}
+
+    cfg = OrganizerConfig(mode="copy")
+    assert cfg.lookup.force_update is True
+    report = organize_library(
+        inbox,
+        library,
+        cfg,
+        lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_http),
+    )
+
+    assert not report.errors
+    out = library / "米津玄師" / "[2020.08.05] STRAY SHEEP [16Bit-44.1kHz]" / "01. カムパネルラ.flac"
+    assert out.is_file()
+    a = FLAC(out)
+    assert a["ALBUMARTIST"] == ["米津玄師"]
+    assert a["ARTIST"] == ["Kenshi Yonezu"]
+    assert a["TITLE"] == ["カムパネルラ"]
+    assert a["DATE"] == ["2020-08-05"]
+    assert report.summary_counts()["tag_source_itunes"] == 1
+
+
+def test_parse_filename_segments_mixed_patterns() -> None:
+    from flac_organizer.lookup import parse_filename_segments
+
+    segs, d, t, dt = parse_filename_segments("Kenshi Yonezu - STRAY SHEEP - 01 - Campanella")
+    assert segs == ["Kenshi Yonezu", "STRAY SHEEP", "Campanella"] and d is None and t == 1 and dt is None
+
+    segs, d, t, dt = parse_filename_segments("[2020.08.05] 米津玄師 - STRAY SHEEP - 01. カムパネルラ [24Bit-96kHz]")
+    assert segs == ["米津玄師", "STRAY SHEEP", "カムパネルラ"] and t == 1 and dt == "2020-08-05"
+
+    segs, d, t, dt = parse_filename_segments("아이유_LILAC_01_라일락")
+    assert segs == ["아이유", "LILAC", "라일락"] and t == 1
+
+    segs, d, t, dt = parse_filename_segments("Kenshi Yonezu_STRAY SHEEP_01_Campanella")
+    assert segs == ["Kenshi Yonezu", "STRAY SHEEP", "Campanella"] and t == 1
+
+    segs, d, t, dt = parse_filename_segments("[아이유] 01. 라일락")
+    assert segs == ["아이유", "라일락"] and t == 1
+
+    segs, d, t, dt = parse_filename_segments("01.One More Time-Daft Punk")
+    assert segs == ["One More Time", "Daft Punk"] and t == 1
+
+    segs, d, t, dt = parse_filename_segments("아이유 - LILAC [2021] 01. 라일락")
+    assert segs == ["아이유", "LILAC", "라일락"] and t == 1 and dt == "2021"
+
+    segs, d, t, dt = parse_filename_segments("01. 라일락 (아이유)")
+    assert segs == ["라일락", "아이유"] and t == 1
+
+    # Hyphenated genre words like J-Pop must NOT be split erroneously
+    segs, d, t, dt = parse_filename_segments("01. J-Pop Song")
+    assert segs == ["J-Pop Song"] and t == 1
+
+
+def test_mixed_filename_splitting_with_garbled_tags_and_miss_keeps_original(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+
+    bad_artist = "아이유".encode("cp949").decode("latin-1")
+    bad_album = "라일락".encode("cp949").decode("latin-1")
+
+    # 1) Mixed underscore filename '아이유_LILAC_01_라일락.flac' with garbled tags inside generic folder
+    _make_real_flac(
+        inbox / "Downloads" / "아이유_LILAC_01_라일락.flac",
+        {"artist": bad_artist, "album": bad_album, "title": "???", "tracknumber": "1"},
+    )
+
+    # 2) Reversed 'Title - Artist' filenames in one folder with garbled tags -> folder consensus swaps automatically!
+    _make_real_flac(
+        inbox / "mix_reversed" / "01. 라일락 - 아이유.flac",
+        {"artist": bad_artist, "album": bad_album, "title": "???", "tracknumber": "1"},
+    )
+    _make_real_flac(
+        inbox / "mix_reversed" / "02. Flu - 아이유.flac",
+        {"artist": bad_artist, "album": bad_album, "title": "???", "tracknumber": "2"},
+    )
+
+    # 3) Tight-hyphen reversed single file '01.One More Time-Daft Punk.flac' with garbled tags
+    _make_real_flac(
+        inbox / "single_tight" / "01.One More Time-Daft Punk.flac",
+        {"artist": "???", "album": "???", "title": "???", "tracknumber": "1"},
+    )
+
+    # 4) Unresolvable garbled-tag file -> MUST keep original filename AND original TAG (ReplayGain only!)
+    orig_miss_tags = {"artist": bad_artist, "album": bad_album, "title": "???", "tracknumber": "99"}
+    _make_real_flac(
+        inbox / "unmatched_dir" / "Unknown_Artist_99_Totally_Nonexistent_Track.flac",
+        orig_miss_tags,
+    )
+
+    def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        # Case 1: album search for LILAC
+        if "itunes.apple.com/search" in url and "entity=album" in url and "LILAC" in url and "country=KR" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 8101,
+                        "artistName": "아이유",
+                        "collectionName": "LILAC",
+                        "trackCount": 2,
+                        "releaseDate": "2021-03-25T07:00:00Z",
+                    }
+                ],
+            }
+        # Case 2: song discovery for reversed folder ('01. 라일락 - 아이유')
+        if "itunes.apple.com/search" in url and "entity=song" in url and "%EB%9D%BC%EC%9D%BC%EB%9D%BD" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "collectionId": 8101,
+                        "collectionName": "LILAC",
+                        "artistName": "아이유",
+                        "trackName": "라일락",
+                        "trackNumber": 1,
+                        "trackCount": 2,
+                        "releaseDate": "2021-03-25T07:00:00Z",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=8101" in url:
+            return {
+                "resultCount": 3,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 8101},
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "라일락",
+                        "artistName": "아이유",
+                        "trackNumber": 1,
+                        "trackCount": 2,
+                        "discNumber": 1,
+                        "discCount": 1,
+                    },
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "Flu",
+                        "artistName": "아이유",
+                        "trackNumber": 2,
+                        "trackCount": 2,
+                        "discNumber": 1,
+                        "discCount": 1,
+                    },
+                ],
+            }
+        # Case 3: tight-hyphen '01.One More Time-Daft Punk' via iTunes song search
+        if "itunes.apple.com/search" in url and "entity=song" in url and "One+More+Time" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackId": 999,
+                        "collectionId": 8102,
+                        "collectionName": "Discovery",
+                        "artistName": "Daft Punk",
+                        "trackName": "One More Time",
+                        "trackNumber": 1,
+                        "trackCount": 14,
+                        "discNumber": 1,
+                        "discCount": 1,
+                        "releaseDate": "2001-03-12T08:00:00Z",
+                    }
+                ],
+            }
+        return {}
+
+    cfg = OrganizerConfig(mode="copy")
+    # Note: Case 1 & Case 2 both resolve to 아이유 / [2021.03.25] LILAC / 01. 라일락.flac if run together,
+    # so run Case 1 separately from Case 2+3+4 to avoid intentional destination collision on track 01.
+    in_a = tmp_path / "in_a"
+    out_a = tmp_path / "out_a"
+    _make_real_flac(
+        in_a / "Downloads" / "아이유_LILAC_01_라일락.flac",
+        {"artist": bad_artist, "album": bad_album, "title": "???", "tracknumber": "1"},
+    )
+    rep_a = organize_library(
+        in_a, out_a, cfg, lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_http)
+    )
+    assert not rep_a.errors
+    assert (out_a / "아이유" / "[2021.03.25] LILAC [16Bit-44.1kHz]" / "01. 라일락.flac").is_file()
+
+    # Remove Downloads from inbox before running Case 2, 3, 4 together
+    (inbox / "Downloads" / "아이유_LILAC_01_라일락.flac").unlink()
+    rep_b = organize_library(
+        inbox, library, cfg, lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_http)
+    )
+    assert not rep_b.errors
+    assert (library / "아이유" / "[2021.03.25] LILAC [16Bit-44.1kHz]" / "01. 라일락.flac").is_file()
+    assert (library / "아이유" / "[2021.03.25] LILAC [16Bit-44.1kHz]" / "02. Flu.flac").is_file()
+    assert (library / "Daft Punk" / "[2001.03.12] Discovery [16Bit-44.1kHz]" / "01. One More Time.flac").is_file()
+
+    # Case 4: Unmatched garbled file kept exact original filename & original TAGs untouched (ReplayGain only!)
+    kept = library / "_untagged" / "unmatched_dir" / "Unknown_Artist_99_Totally_Nonexistent_Track.flac"
+    assert kept.is_file()
+    kept_audio = FLAC(kept)
+    assert kept_audio["ARTIST"] == [bad_artist]
+    assert kept_audio["TITLE"] == ["???"]
+    assert "REPLAYGAIN_TRACK_GAIN" in kept_audio
+
+

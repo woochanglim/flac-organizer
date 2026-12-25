@@ -199,6 +199,23 @@ class TrackHints:
     date: str | None = None
     track_num: int | None = None
     disc_num: int | None = None
+    # Ordered clean text segments split from the filename (artist/album/title in unknown order)
+    filename_segments: list[str] = field(default_factory=list)
+    # True when core lookup fields (artist/album/title) came from valid existing tags
+    from_clean_tags: bool = False
+
+    def candidate_titles(self) -> list[str]:
+        """Return deduplicated title candidates (primary title + split filename segments when not tag-driven)."""
+        out: list[str] = []
+        seen: set[str] = set()
+        for val in ([self.title] + ([] if self.from_clean_tags else self.filename_segments)):
+            if not val:
+                continue
+            key = _norm_compare(val)
+            if key and key not in seen:
+                seen.add(key)
+                out.append(val)
+        return out
 
     def summary(self) -> str:
         parts = []
@@ -214,6 +231,8 @@ class TrackHints:
             parts.append(f"title={self.title!r}")
         if self.date:
             parts.append(f"date={self.date!r}")
+        if self.filename_segments and not self.from_clean_tags:
+            parts.append(f"fn_parts={self.filename_segments!r}")
         return ", ".join(parts) if parts else "none"
 
 
@@ -257,6 +276,245 @@ def _is_generic_folder_name(name: str | None) -> bool:
     return not cleaned or cleaned in _GENERIC_BUCKET_DIRS
 
 
+_INLINE_DATE_BRACKET_RE = re.compile(
+    r"[\[(]\s*(\d{4}(?:[-./]\d{1,2}(?:[-./]\d{1,2})?)?)\s*[\])]"
+)
+_LEADING_BRACKET_TOKEN_RE = re.compile(r"^\s*[\[(]([^\[\]()]{1,60})[\])]\s*(.+)$")
+_PURE_DISC_TRACK_RE = re.compile(
+    r"^(?:(?:cd|disc|disk|d)\s*)?0*(\d{1,2})\s*[-_.]\s*0*(\d{1,3})$",
+    re.IGNORECASE,
+)
+_PURE_TRACK_NUM_RE = re.compile(
+    r"^(?:(?:track|트랙|トラック)\s*)?[\[(]?0*(\d{1,3})[\])]?\.?$",
+    re.IGNORECASE,
+)
+_INLINE_TRACK_SPLIT_RE = re.compile(r"^(.+?)\s+(\d{1,2})\.\s*(.+)$")
+_TRAILING_PAREN_RE = re.compile(r"^(.+?)\s*\(([^()]{1,50})\)\s*$")
+_VERSION_PAREN_RE = re.compile(
+    r"\b(?:feat\.?|ft\.?|live|remix|inst\.?|instrumental|ver\.?|version|acoustic|remaster(?:ed)?|"
+    r"edit|mix|demo|original|single|ep|deluxe|radio|extended|bonus|ost|mr)\b",
+    re.IGNORECASE,
+)
+_STRONG_SEG_SPLIT_RE = re.compile(r"\s+(?:[-–—|/])\s+")
+
+
+def _strip_track_prefix_from_segment(seg: str) -> tuple[int | None, int | None, str]:
+    """Extract optional leading disc/track number from a single filename segment."""
+    s = seg.strip()
+    if not s:
+        return None, None, ""
+    if (m := _PURE_DISC_TRACK_RE.match(s)):
+        return int(m.group(1)), int(m.group(2)), ""
+    if (m := _PURE_TRACK_NUM_RE.match(s)):
+        val = int(m.group(1))
+        if val <= 99:
+            return None, val, ""
+    if (m := _FN_DISC_DASH_TRACK_RE.match(s)):
+        return int(m.group(1)), int(m.group(2)), m.group(3).strip()
+    if (m := _FN_3DIGIT_DISC_TRACK_RE.match(s)):
+        return int(m.group(1)), int(m.group(2)), m.group(3).strip()
+    if (m := _FN_BRACKET_TRACK_RE.match(s)):
+        return None, int(m.group(1)), m.group(2).strip()
+    if (m := _FN_WORD_TRACK_RE.match(s)):
+        return None, int(m.group(1)), m.group(2).strip()
+    if (m := _FN_TRACK_PREFIX_RE.match(s)):
+        return None, int(m.group(1)), m.group(2).strip()
+    return None, None, s
+
+
+def _split_tight_hyphen_segment(seg: str) -> list[str]:
+    """Split tight hyphen-delimited fields (e.g. 'One More Time-Daft Punk' or '아이유-LILAC-01-라일락')
+    while avoiding splits inside normal hyphenated words like 'J-Pop', 'Hi-Res', or 'Self-Control'.
+    """
+    if "-" not in seg or " - " in seg:
+        return [seg]
+    # Don't split a pure disc-track like 1-01
+    if _PURE_DISC_TRACK_RE.match(seg.strip()):
+        return [seg]
+    parts = [p.strip() for p in seg.split("-") if p.strip()]
+    if len(parts) < 2:
+        return [seg]
+    # Avoid breaking single-letter prefixes like 'J-Pop', 'K-Pop', '01. J-Pop Song', 'X-Ray'
+    if any(
+        (len(p) == 1 and p.isascii() and p.isalpha())
+        or bool(re.search(r"(?:^|[\s._])[A-Za-z]$", p))
+        for p in parts[:-1]
+    ):
+        return [seg]
+    has_numeric_part = any(p.isdigit() for p in parts)
+    has_multiword_part = any(" " in p for p in parts)
+    has_cjk_boundary = any(has_hangul(p) or has_japanese_script(p) for p in parts)
+    if len(parts) >= 3 or has_numeric_part or has_multiword_part or has_cjk_boundary:
+        return parts
+    return [seg]
+
+
+def parse_filename_segments(
+    raw_stem: str,
+) -> tuple[list[str], int | None, int | None, str | None]:
+    """Split a mixed filename stem into clean text segments + (disc_num, track_num, date).
+
+    Handles mixed artist/album/track/title patterns such as:
+    - 'Kenshi Yonezu - STRAY SHEEP - 01 - Campanella'
+    - '[2020.08.05] 米津玄師 - STRAY SHEEP - 01. カムパネルラ [24Bit-96kHz]'
+    - '아이유_LILAC_01_라일락' / 'Kenshi Yonezu_STRAY SHEEP_01_Campanella'
+    - '[아이유] 01. 라일락'
+    - '01.One More Time-Daft Punk'
+    - '01. 라일락 - 아이유'
+    - '아이유 - LILAC [2021] 01. 라일락'
+    """
+    work = _strip_noise(raw_stem)
+    fn_date: str | None = None
+    fn_disc: int | None = None
+    fn_track: int | None = None
+
+    # 1. Extract & remove any embedded [YYYY.MM.DD] / (YYYY) date brackets from the filename
+    def _consume_date(match: re.Match[str]) -> str:
+        nonlocal fn_date
+        parsed = parse_date(match.group(1))
+        if parsed and 1900 <= parsed.year <= 2100:
+            if fn_date is None:
+                fn_date = parsed.format("-")
+            return " "
+        return match.group(0)
+
+    work = _INLINE_DATE_BRACKET_RE.sub(_consume_date, work)
+    work = " ".join(work.split()).strip(" -_")
+
+    # 2. Extract leading [Artist] or (Artist) bracket token (unless it is a track number like [01])
+    leading_tokens: list[str] = []
+    if (bm := _LEADING_BRACKET_TOKEN_RE.match(work)):
+        tok = bm.group(1).strip()
+        rest = bm.group(2).strip()
+        if tok.isdigit():
+            fn_track = int(tok)
+            work = rest
+        elif rest and not _is_generic_folder_name(tok):
+            leading_tokens.append(tok)
+            work = rest
+
+    # 3. Split on underscores when '_' clearly separates fields (multiple '_' or '_01_' or spaces+underscores)
+    if "_" in work:
+        if " - " in work:
+            # Replace standalone '_' inside hyphen-separated pieces only if no spaces exist
+            if " " not in work:
+                work = work.replace("_", " ")
+        elif work.count("_") >= 2 or re.search(r"_\d{1,3}(?:_|$)", work) or " " in work:
+            # Split into field chunks on '_'
+            raw_chunks = [c.strip() for c in work.split("_") if c.strip()]
+        else:
+            # Single '_' with no spaces (e.g. '01_Campanella' or 'Kenshi_Yonezu'): convert to space
+            work = work.replace("_", " ")
+            raw_chunks = [work]
+    else:
+        raw_chunks = [work] if work else []
+
+    if "raw_chunks" not in locals():
+        raw_chunks = [work] if work else []
+
+    # 4. Split each chunk on strong delimiters (' - ', ' | ', ' / ', etc.), then tight hyphens if needed
+    split_chunks: list[str] = list(leading_tokens)
+    for chunk in raw_chunks:
+        for piece in _STRONG_SEG_SPLIT_RE.split(chunk):
+            piece = piece.strip()
+            if not piece:
+                continue
+            # Also split inline '<Album> 01. <Title>' pattern inside a segment
+            if (im := _INLINE_TRACK_SPLIT_RE.match(piece)):
+                left_s, num_s, right_s = im.group(1).strip(), im.group(2), im.group(3).strip()
+                if left_s and right_s and not left_s.isdigit():
+                    split_chunks.append(left_s)
+                    split_chunks.append(f"{num_s}. {right_s}")
+                    continue
+            for sub in _split_tight_hyphen_segment(piece):
+                if sub.strip():
+                    split_chunks.append(sub.strip())
+
+    # 5. Extract disc/track numbers from segments and retain clean text segments
+    segments: list[str] = []
+    for seg in split_chunks:
+        d, t, rem = _strip_track_prefix_from_segment(seg)
+        if d is not None and fn_disc is None:
+            fn_disc = d
+        if t is not None and fn_track is None:
+            fn_track = t
+        rem = rem.strip(" -_.")
+        if not rem:
+            continue
+        if _FN_PLACEHOLDER_TITLE_RE.match(rem):
+            if fn_track is None:
+                digits = re.search(r"(\d{1,3})$", rem)
+                if digits:
+                    fn_track = int(digits.group(1))
+            continue
+        segments.append(rem)
+
+    # 6. If only 1 segment remains and it has a trailing '(Artist)' parenthetical (not a version tag),
+    #    add the stripped title and parenthetical text as extra split segments for fallback search.
+    if len(segments) == 1:
+        pm = _TRAILING_PAREN_RE.match(segments[0])
+        if pm and not _VERSION_PAREN_RE.search(pm.group(2)):
+            main_part = pm.group(1).strip()
+            paren_part = pm.group(2).strip()
+            if main_part and paren_part:
+                segments = [main_part, paren_part]
+
+    return segments, fn_disc, fn_track, fn_date
+
+
+def _refine_folder_hints_from_filename_segments(hints_list: list[TrackHints]) -> None:
+    """Use cross-track repetition across a folder to resolve ambiguous mixed-filename segment roles.
+
+    Example: In a folder containing
+      - '01. 라일락 - 아이유.flac' -> segments=['라일락', '아이유']
+      - '02. Flu - 아이유.flac'   -> segments=['Flu', '아이유']
+    Segment index 1 ('아이유') repeats across files while index 0 ('라일락', 'Flu') is unique per track,
+    so we automatically identify '아이유' as artist and '라일락'/'Flu' as track titles.
+    """
+    seg_hints = [
+        h for h in hints_list if not h.from_clean_tags and len(h.filename_segments) >= 2
+    ]
+    if len(seg_hints) < 2:
+        return
+
+    # Only apply positional consensus when tracks share the same segment count (e.g. all 2 or all 3)
+    lengths = {len(h.filename_segments) for h in seg_hints}
+    if len(lengths) != 1:
+        return
+    seg_len = next(iter(lengths))
+
+    distinct_per_pos = [
+        len({_norm_compare(h.filename_segments[pos]) for h in seg_hints})
+        for pos in range(seg_len)
+    ]
+
+    if seg_len == 2:
+        # Reversed 'Title - Artist' or 'Title - Album': pos 0 varies per track, pos 1 is identical across all tracks!
+        if distinct_per_pos[0] >= 2 and distinct_per_pos[1] == 1:
+            shared = seg_hints[0].filename_segments[1]
+            for h in seg_hints:
+                h.title = h.filename_segments[0]
+                if not h.artist or _norm_compare(h.artist) == _norm_compare(h.filename_segments[0]):
+                    h.artist = shared
+                if not h.albumartist or _norm_compare(h.albumartist) == _norm_compare(h.filename_segments[0]):
+                    h.albumartist = shared
+    elif seg_len == 3:
+        # Find the unique-per-track position (title) vs shared positions (artist & album)
+        unique_positions = [p for p, cnt in enumerate(distinct_per_pos) if cnt >= 2]
+        shared_positions = [p for p, cnt in enumerate(distinct_per_pos) if cnt == 1]
+        if len(unique_positions) == 1 and len(shared_positions) == 2:
+            t_pos = unique_positions[0]
+            s0_pos, s1_pos = shared_positions[0], shared_positions[1]
+            for h in seg_hints:
+                h.title = h.filename_segments[t_pos]
+                if not h.albumartist:
+                    h.albumartist = h.filename_segments[s0_pos]
+                if not h.artist:
+                    h.artist = h.filename_segments[s0_pos]
+                if not h.album:
+                    h.album = h.filename_segments[s1_pos]
+
+
 def extract_hints_from_path(
     src: Path,
     input_dir: Path,
@@ -264,64 +522,22 @@ def extract_hints_from_path(
     *,
     ignore_existing_tags: bool = False,
 ) -> TrackHints:
-    """Extract artist/album/date/disc/track/title hints from folder path, filename, and clean tags."""
+    """Extract artist/album/date/disc/track/title hints from clean tags, folder path, and split filename."""
     upper = {} if ignore_existing_tags else {k.upper(): v for k, v in existing_tags.items()}
     hints = TrackHints(source=src)
 
-    # 1. Parse filename stem (convert underscore-only stems to spaces cleanly)
-    raw_stem = src.stem
-    if "_" in raw_stem and " " not in raw_stem:
-        raw_stem = raw_stem.replace("_", " ")
-    stem = _strip_noise(raw_stem)
-    fn_disc: int | None = None
-    fn_track: int | None = None
-    fn_title: str | None = stem or None
+    # 1. Split filename stem into clean text segments + disc/track/date
+    fn_segments, fn_disc, fn_track, fn_date = parse_filename_segments(src.stem)
     fn_artist: str | None = None
     fn_album: str | None = None
+    fn_title: str | None = None
 
-    m = _FN_DISC_DASH_TRACK_RE.match(stem)
-    if m:
-        fn_disc = int(m.group(1))
-        fn_track = int(m.group(2))
-        fn_title = m.group(3).strip()
-    elif (m := _FN_3DIGIT_DISC_TRACK_RE.match(stem)):
-        fn_disc = int(m.group(1))
-        fn_track = int(m.group(2))
-        fn_title = m.group(3).strip()
-    elif (m := _FN_BRACKET_TRACK_RE.match(stem)):
-        fn_track = int(m.group(1))
-        fn_title = m.group(2).strip()
-    elif (m := _FN_WORD_TRACK_RE.match(stem)):
-        fn_track = int(m.group(1))
-        fn_title = m.group(2).strip()
-    elif (m := _FN_TRACK_PREFIX_RE.match(stem)):
-        fn_track = int(m.group(1))
-        fn_title = m.group(2).strip()
-    elif (m := _FN_ARTIST_TRACK_TITLE_RE.match(stem)):
-        left_part = m.group(1).strip()
-        fn_track = int(m.group(2))
-        fn_title = m.group(3).strip()
-        if " - " in left_part:
-            a_part, alb_part = left_part.split(" - ", 1)
-            fn_artist = a_part.strip() or None
-            fn_album = alb_part.strip() or None
-        else:
-            fn_artist = left_part or None
-
-    if fn_title and " - " in fn_title and fn_artist is None:
-        parts = [p.strip() for p in fn_title.split(" - ") if p.strip()]
-        if len(parts) == 2:
-            fn_artist, fn_title = parts[0], parts[1]
-        elif len(parts) >= 3:
-            fn_artist, fn_album, fn_title = parts[0], parts[1], " - ".join(parts[2:])
-
-    # Treat placeholder filenames like '01', 'Track 01', '트랙 01' as track-number-only hints
-    if fn_title and _FN_PLACEHOLDER_TITLE_RE.match(fn_title):
-        if fn_track is None:
-            digits = re.search(r"(\d{1,3})$", fn_title)
-            if digits:
-                fn_track = int(digits.group(1))
-        fn_title = None
+    if len(fn_segments) == 1:
+        fn_title = fn_segments[0]
+    elif len(fn_segments) == 2:
+        fn_artist, fn_title = fn_segments[0], fn_segments[1]
+    elif len(fn_segments) >= 3:
+        fn_artist, fn_album, fn_title = fn_segments[0], fn_segments[1], " - ".join(fn_segments[2:])
 
     # 2. Parse relative folder hierarchy (excluding input_dir itself)
     try:
@@ -374,16 +590,27 @@ def extract_hints_from_path(
         if _is_generic_folder_name(folder_album):
             folder_album = None
 
-    # 3. Merge existing non-empty, non-garbled tags with parsed folder/filename hints
+    # If 2-segment filename has first segment matching folder_album, treat it as album instead of artist
+    if len(fn_segments) == 2 and folder_album and _similarity(fn_segments[0], folder_album) >= 0.8:
+        fn_album = fn_segments[0]
+        fn_artist = None
+
+    # 3. Merge existing clean tags (highest priority when normal) with parsed folder/filename hints
+    tag_aa = _clean_tag_hint(upper, "ALBUMARTIST")
+    tag_ar = _clean_tag_hint(upper, "ARTIST")
+    tag_album = _clean_tag_hint(upper, "ALBUM")
+    tag_title = _clean_tag_hint(upper, "TITLE")
     tag_track, _ = parse_index_and_total(_clean_tag_hint(upper, "TRACKNUMBER"))
     tag_disc, _ = parse_index_and_total(_clean_tag_hint(upper, "DISCNUMBER"))
     tag_date_obj = parse_date(_clean_tag_hint(upper, "DATE", "ORIGINALDATE", "YEAR"))
 
-    hints.albumartist = _clean_tag_hint(upper, "ALBUMARTIST") or folder_artist or fn_artist
-    hints.artist = _clean_tag_hint(upper, "ARTIST") or fn_artist or folder_artist
-    hints.album = _clean_tag_hint(upper, "ALBUM") or folder_album or fn_album
-    hints.title = _clean_tag_hint(upper, "TITLE") or fn_title
-    hints.date = (tag_date_obj.format("-") if tag_date_obj else None) or folder_date
+    hints.from_clean_tags = bool((tag_aa or tag_ar) and tag_album and tag_title)
+    hints.filename_segments = list(fn_segments)
+    hints.albumartist = tag_aa or tag_ar or folder_artist or fn_artist
+    hints.artist = tag_ar or tag_aa or fn_artist or folder_artist
+    hints.album = tag_album or folder_album or fn_album
+    hints.title = tag_title or fn_title
+    hints.date = (tag_date_obj.format("-") if tag_date_obj else None) or folder_date or fn_date
     hints.track_num = tag_track if tag_track is not None else fn_track
     hints.disc_num = (
         tag_disc
@@ -768,17 +995,53 @@ class MetadataLookupClient:
 
     # --- Album / Track lookup orchestration ---
 
+    @staticmethod
+    def _best_title_similarity(hint: TrackHints, candidate_title: str) -> float:
+        cands = hint.candidate_titles()
+        if not cands or not candidate_title:
+            return 0.0
+        return max(_similarity(c, candidate_title) for c in cands)
+
+    @staticmethod
+    def _build_itunes_song_terms(hint: TrackHints) -> list[str]:
+        """Build ordered deduplicated search terms from clean tags or split filename segments."""
+        terms: list[str] = []
+        seen: set[str] = set()
+
+        def _add(t: str | None) -> None:
+            if not t:
+                return
+            cleaned = " ".join(t.split()).strip()
+            key = cleaned.lower()
+            if cleaned and key not in seen:
+                seen.add(key)
+                terms.append(cleaned)
+
+        artist_q = hint.artist or hint.albumartist
+        if artist_q and hint.title:
+            _add(f"{artist_q} {hint.title}")
+        if not hint.from_clean_tags and len(hint.filename_segments) >= 2:
+            # Combined split tokens find exact matches regardless of artist/album/title order
+            _add(" ".join(hint.filename_segments))
+        _add(hint.title)
+        if not hint.from_clean_tags:
+            for seg in hint.filename_segments:
+                _add(seg)
+        return terms
+
     def lookup_folder_tracks(
         self,
         folder_hints: list[TrackHints],
     ) -> dict[Path, TrackLookupResult]:
-        """Resolve missing tags across providers in priority order (default: iTunes -> Discogs -> MusicBrainz).
+        """Resolve tags across providers in priority order (default: iTunes -> Discogs -> MusicBrainz).
 
         When prefer_japanese_script is True and an earlier provider returns a match
         without Japanese original script (and not Korean Hangul), keep checking remaining
         providers all the way through the last provider (e.g. MusicBrainz) to see if a
         Japanese original release exists before committing the final result.
         """
+        _refine_folder_hints_from_filename_segments(folder_hints)
+
         final_results: dict[Path, TrackLookupResult] = {}
         provisional_results: dict[Path, TrackLookupResult] = {}
 
@@ -1030,7 +1293,7 @@ class MetadataLookupClient:
         any_hangul = any(
             has_hangul(x)
             for h in hints_list
-            for x in (h.albumartist, h.artist, h.album, h.title)
+            for x in (h.albumartist, h.artist, h.album, h.title, *h.filename_segments)
             if x
         )
         if any_hangul and "KR" in countries:
@@ -1258,12 +1521,11 @@ class MetadataLookupClient:
         countries: list[str],
         total_folder_tracks: int,
     ) -> dict[Path, TrackLookupResult]:
-        """Discover an iTunes album collectionId from filename track titles when folder album lookup misses."""
+        """Discover an iTunes album collectionId from split filename segments when folder album lookup misses."""
         seed = pending_hints[0]
-        if not seed.title:
+        terms = self._build_itunes_song_terms(seed)
+        if not terms:
             return {}
-        artist_q = seed.artist or seed.albumartist
-        terms = [f"{artist_q} {seed.title}".strip(), seed.title] if artist_q else [seed.title]
 
         for country in countries:
             lang = _ITUNES_LANG_MAP.get(country, "en_us")
@@ -1292,7 +1554,7 @@ class MetadataLookupClient:
 
             seen_cids: set[str] = set()
             for song in songs[:3]:
-                if _similarity(seed.title, str(song.get("trackName") or "")) < self.cfg.min_match_score:
+                if self._best_title_similarity(seed, str(song.get("trackName") or "")) < self.cfg.min_match_score:
                     continue
                 cid = str(song.get("collectionId") or "")
                 if not cid or cid in seen_cids:
@@ -1347,7 +1609,7 @@ class MetadataLookupClient:
                 tr_title = str(tr.get("trackName") or "").strip()
                 tr_num = int(tr.get("trackNumber") or 0)
                 d_num = int(tr.get("discNumber") or 1)
-                title_sim = _similarity(hint.title or "", tr_title) if hint.title else 0.0
+                title_sim = self._best_title_similarity(hint, tr_title)
                 pos_match = (
                     hint.track_num is not None
                     and hint.track_num == tr_num
@@ -1428,10 +1690,9 @@ class MetadataLookupClient:
     def _lookup_single_itunes_song(
         self, hint: TrackHints, countries: list[str]
     ) -> TrackLookupResult | None:
-        if not hint.title:
+        terms = self._build_itunes_song_terms(hint)
+        if not terms:
             return None
-        artist_q = hint.artist or hint.albumartist
-        terms = [f"{artist_q} {hint.title}".strip(), hint.title] if artist_q else [hint.title]
         provisional: TrackLookupResult | None = None
 
         for country in countries:
@@ -1459,19 +1720,22 @@ class MetadataLookupClient:
             if not songs:
                 continue
 
-            best = max(
-                songs,
-                key=lambda s: (
-                    _similarity(hint.title or "", str(s.get("trackName") or ""))
-                    + (
-                        0.2
-                        if self.cfg.prefer_japanese_script
-                        and has_japanese_script(str(s.get("trackName") or ""))
-                        else 0.0
-                    )
-                ),
-            )
-            sim = _similarity(hint.title or "", str(best.get("trackName") or ""))
+            def _score_song(s: dict[str, Any]) -> float:
+                tr_name = str(s.get("trackName") or "")
+                art_name = str(s.get("artistName") or "")
+                col_name = _strip_itunes_suffix(str(s.get("collectionName") or ""))
+                base = self._best_title_similarity(hint, tr_name)
+                if not hint.from_clean_tags and hint.filename_segments:
+                    if any(_similarity(seg, art_name) >= 0.7 for seg in hint.filename_segments):
+                        base += 0.15
+                    if any(_similarity(seg, col_name) >= 0.7 for seg in hint.filename_segments):
+                        base += 0.10
+                if self.cfg.prefer_japanese_script and has_japanese_script(tr_name):
+                    base += 0.2
+                return base
+
+            best = max(songs, key=_score_song)
+            sim = self._best_title_similarity(hint, str(best.get("trackName") or ""))
             if sim < self.cfg.min_match_score:
                 continue
 
@@ -1732,7 +1996,7 @@ class MetadataLookupClient:
                 if idx in used_indices:
                     continue
                 tr_title = str(tr.get("title") or (tr.get("recording") or {}).get("title") or "")
-                title_sim = _similarity(hint.title or "", tr_title) if hint.title else 0.0
+                title_sim = self._best_title_similarity(hint, tr_title)
 
                 pos_match = (
                     hint.track_num is not None
@@ -1807,19 +2071,36 @@ class MetadataLookupClient:
         return matched
 
     def _lookup_single_mb_recording(self, hint: TrackHints) -> TrackLookupResult | None:
-        if not hint.title:
+        title_cands = hint.candidate_titles()
+        if not title_cands:
             return None
         artist_q = hint.artist or hint.albumartist
         candidate_queries: list[list[str]] = []
+        seen_q: set[str] = set()
+
+        def _add_q(parts: list[str]) -> None:
+            joined = " AND ".join(parts)
+            if joined not in seen_q:
+                seen_q.add(joined)
+                candidate_queries.append(parts)
+
+        primary_title = title_cands[0]
         if artist_q and hint.album:
-            candidate_queries.append(
-                [f'recording:"{hint.title}"', f'artist:"{artist_q}"', f'release:"{hint.album}"']
-            )
+            _add_q([f'recording:"{primary_title}"', f'artist:"{artist_q}"', f'release:"{hint.album}"'])
         if artist_q:
-            candidate_queries.append([f'recording:"{hint.title}"', f'artist:"{artist_q}"'])
+            _add_q([f'recording:"{primary_title}"', f'artist:"{artist_q}"'])
         if hint.album and not artist_q:
-            candidate_queries.append([f'recording:"{hint.title}"', f'release:"{hint.album}"'])
-        candidate_queries.append([f'recording:"{hint.title}"'])
+            _add_q([f'recording:"{primary_title}"', f'release:"{hint.album}"'])
+        _add_q([f'recording:"{primary_title}"'])
+
+        # Multi-hypothesis split filename queries (e.g. reversed 'Title - Artist' or 'Album - Artist - Title')
+        if not hint.from_clean_tags and len(hint.filename_segments) >= 2:
+            segs = hint.filename_segments
+            for i, title_seg in enumerate(segs):
+                others = [segs[j] for j in range(len(segs)) if j != i]
+                if others:
+                    _add_q([f'recording:"{title_seg}"', f'artist:"{others[0]}"'])
+                _add_q([f'recording:"{title_seg}"'])
 
         recs: list[dict[str, Any]] = []
         for q_parts in candidate_queries:
@@ -1916,20 +2197,36 @@ class MetadataLookupClient:
         album_hint = next((h.album for h in hints_list if h.album), None)
         artist_hint = next((h.albumartist or h.artist for h in hints_list if (h.albumartist or h.artist)), None)
         title_hint = next((h.title for h in hints_list if h.title), None)
+        seed_hint = next((h for h in hints_list if h.filename_segments), None)
 
         search_attempts: list[dict[str, str]] = []
+        seen_attempts: set[tuple[tuple[str, str], ...]] = set()
+
+        def _add_attempt(params: dict[str, str]) -> None:
+            key = tuple(sorted(params.items()))
+            if key not in seen_attempts:
+                seen_attempts.add(key)
+                search_attempts.append(params)
+
         if album_hint:
             if artist_hint:
-                search_attempts.append(
+                _add_attempt(
                     {"type": "release", "release_title": album_hint, "artist": artist_hint, "per_page": "10"}
                 )
-            search_attempts.append({"type": "release", "release_title": album_hint, "per_page": "10"})
+            _add_attempt({"type": "release", "release_title": album_hint, "per_page": "10"})
         if title_hint:
             if artist_hint:
-                search_attempts.append(
+                _add_attempt(
                     {"type": "release", "track": title_hint, "artist": artist_hint, "per_page": "10"}
                 )
-            search_attempts.append({"type": "release", "track": title_hint, "per_page": "10"})
+            _add_attempt({"type": "release", "track": title_hint, "per_page": "10"})
+
+        # Multi-hypothesis split filename attempts (handles reversed or mixed artist/album/title)
+        if seed_hint and not seed_hint.from_clean_tags and len(seed_hint.filename_segments) >= 2:
+            segs = seed_hint.filename_segments
+            _add_attempt({"type": "release", "q": " ".join(segs), "per_page": "10"})
+            for seg in segs:
+                _add_attempt({"type": "release", "track": seg, "per_page": "10"})
 
         results: list[dict[str, Any]] = []
         for params in search_attempts:
@@ -2018,7 +2315,7 @@ class MetadataLookupClient:
             for idx, (d_num, t_num, t_title) in enumerate(parsed_tracks):
                 if idx in used:
                     continue
-                sim = _similarity(hint.title or "", t_title) if hint.title else 0.0
+                sim = self._best_title_similarity(hint, t_title)
                 pos_match = (
                     hint.track_num is not None
                     and hint.track_num == t_num

@@ -28,23 +28,20 @@
 - **날짜 부분 표기**: `YYYY-MM-DD` → `[YYYY.MM.DD] Album`, `YYYY-MM` → `[YYYY.MM] Album`, `YYYY` → `[YYYY] Album`, 없음 → `Album`.
 - **동반 파일(Sidecar)**: `.lrc`/`.srt`/`.vtt` 가사는 바뀐 파일명에 맞춰 리네임, 커버 이미지/`.cue`/`.log`는 앨범 폴더로 동반 복사·이동.
 
-### 3. 누락·깨진·읽기 불가 태그 온라인 자동 복구 (iTunes → Discogs → MusicBrainz) & 일본어·일본 아티스트 규칙
-- 아래 3가지 경우 모두 **깨진 태그를 무시하고 폴더명과 파일명에서 앨범·곡명 힌트를 추출**해 **iTunes (Apple Music JP/KR) → Discogs → MusicBrainz** 순서로 자동 조회하여 정상 UTF-8 태그로 복구합니다:
-  1. **태그 정보가 누락된 경우** (`ARTIST`/`ALBUMARTIST`, `ALBUM`, `TITLE`, `TRACKNUMBER` 누락)
-  2. **태그 인코딩이 깨진 경우(모지바케)** (EUC-KR/CP949·Shift-JIS/CP932·UTF-8 오디코딩 `¾ÆÀÌÀ¯`/`¶óÀÏ¶ô`/`繧ｫ繝`, `???`, ``, 제어문자 등 자동 감지 — 유럽어 악센트 `Beyoncé`/`Björk`/`Sigur Rós` 등은 오탐 없이 보존)
-  3. **태그 블록이 손상되어 읽을 수 없는 경우** (손상된 FLAC Vorbis Comment / MP3 ID3 헤더 등 — 오디오 스트림 헤더에서 음질 정보를 직접 복구하고, 온라인 조회 성공 시 손상된 태그 블록을 자동 복구한 뒤 정상 태그 기록)
-- 폴더명이 일반적(`Downloads`, `New Folder`, `FLAC` 등)이거나 앨범명 검색이 실패해도 **파일명의 곡명(`01. 곡명`, `아티스트 - 곡명`, `01_곡명` 등)**을 기반으로 iTunes·Discogs·MusicBrainz에서 앨범과 곡명을 역탐색합니다.
-  - **`--force-lookup` (또는 `config.toml`의 `lookup.force_update = true`)**: 기존 태그가 이미 있는 파일도 iTunes → Discogs → MusicBrainz로 강제 재조회해 최신 원문 태그·발매일·장르로 일괄 갱신합니다. (조회 실패 시 기존 태그를 유지하고 가사·커버 아트도 보존합니다.)
-  - **항상 원어 최우선**: 기존 태그가 원어(일본어·한국어 등 비라틴 문자)인데 iTunes·Discogs·MusicBrainz에서 원어 태그를 찾지 못하고 영문/로마자 결과만 나온 경우, **기존 원어 태그를 절대 영문으로 덮어쓰지 않고 유지**하며 그 원어 태그에 맞춰 파일명을 정리합니다.
-  - **iTunes (JP/KR)** 및 **MusicBrainz**는 별도 API 키 없이 무료로 동작하며, **Discogs**는 `DISCOGS_TOKEN` 환경변수 또는 `config.toml`의 `lookup.discogs_token`을 설정하면 활성화됩니다.
-  - **일본어 원문 끝까지 검증**: 앞선 소스(iTunes/Discogs)에서 영문/로마자 결과만 나온 경우 바로 확정하지 않고 **마지막 MusicBrainz까지 모두 확인**해 일본어 원문 릴리스가 있으면 원문으로 업그레이드하고, 없으면 최우선 소스(iTunes → Discogs → MusicBrainz 순)의 결과를 최종 반영합니다. (한국어 한글 앨범은 iTunes KR에서 즉시 매칭됩니다.)
+### 3. 온라인 태그 자동 조회·복구 (iTunes → Discogs → MusicBrainz) & 일본어·일본 아티스트 규칙
+- 기본 동작 순서 (`--missing-only`로 누락/깨짐 전용 전환, `--no-online-lookup`으로 비활성화 가능):
+  1. **태그가 정상인 경우**: 기존 TAG 정보를 바탕으로 **iTunes (Apple Music JP/KR) → Discogs → MusicBrainz**를 자동 조회해 최신 원문 TAG·발매일·장르 및 파일명에 반영합니다. (기존 태그가 원어인데 온라인에 영문만 있거나 조회 실패 시 기존 정상 태그를 유지합니다.)
+  2. **태그가 누락되었거나, 인코딩이 깨진 경우(모지바케), 또는 태그를 읽을 수 없는 경우**: 깨진 태그는 무시하고 **폴더명과 파일명을 기반으로** iTunes → Discogs → MusicBrainz를 조회해 정상 UTF-8 태그로 복구한 뒤 파일명에 반영합니다.
+     - EUC-KR/CP949·Shift-JIS/CP932·UTF-8 오디코딩(`¾ÆÀÌÀ¯`/`¶óÀÏ¶ô`/`繧ｫ繝`), `???`, ``, 제어문자, 손상된 FLAC `VORBIS_COMMENT`/MP3 `ID3` 헤더 자동 감지 및 복구 (유럽어 악센트 `Beyoncé`/`Björk`/`Sigur Rós` 오탐 방지).
+  3. **파일명 문자열 자동 분할 검색**: `아티스트 - 앨범명 - 01 - 곡제목`, `아이유_LILAC_01_라일락`, `[2020.08.05] 아티스트 - 앨범 - 01. 곡명`, `[아티스트] 01. 곡명`, `01.곡명-아티스트`, 역순 `01. 곡명 - 아티스트` 등 아티스트·앨범명·트랙 번호·곡 제목이 섞인 파일명을 자동으로 쪼개고 폴더 내 반복 패턴 분석 및 다중 가설 검색으로 3개 사이트에서 앨범과 곡명을 찾아냅니다.
+  4. **조회 실패 시 원본 유지**: 위 방법으로도 일치하는 정보를 찾지 못한 경우 파일명과 TAG를 변경하지 않고 유지하며 **ReplayGain만 반영**합니다 (`move` 모드: 제자리 적용, `copy` 모드: `output/_untagged/<상대경로>`에 원본 그대로 복사 후 ReplayGain만 적용).
+- **항상 원어 최우선**: 기존 정상 태그가 원어(일본어·한국어 등 비라틴 문자)인데 iTunes·Discogs·MusicBrainz에서 원어 태그를 찾지 못하고 영문/로마자 결과만 나온 경우, **기존 원어 태그를 절대 영문으로 덮어쓰지 않고 유지**하며 그 원어 태그에 맞춰 파일명을 정리합니다.
+- **iTunes (JP/KR)** 및 **MusicBrainz**는 별도 API 키 없이 무료로 동작하며, **Discogs**는 `DISCOGS_TOKEN` 환경변수 또는 `config.toml`의 `lookup.discogs_token`을 설정하면 활성화됩니다.
+- **일본어 원문 끝까지 검증**: 앞선 소스(iTunes/Discogs)에서 영문/로마자 결과만 나온 경우 바로 확정하지 않고 **마지막 MusicBrainz까지 모두 확인**해 일본어 원문 릴리스가 있으면 원문으로 업그레이드하고, 없으면 최우선 소스(iTunes → Discogs → MusicBrainz 순)의 결과를 최종 반영합니다. (한국어 한글 앨범은 iTunes KR에서 즉시 매칭됩니다.)
 - **일본인 아티스트 표기 규칙**:
   - `ALBUMARTIST` = **한자 / 일본어 원문** (예: `米津玄師`, `宇多田ヒカル`, `椎名林檎`)
   - `ARTIST` = **영문 표기** (예: `Kenshi Yonezu`, `Hikaru Utada`, `Sheena Ringo` — MusicBrainz 별칭 우선, 미등록 아티스트는 Apple Music US 스토어 `artistId`로 자동 보완)
   - 한국 아티스트(한글/`KR`)나 비일본 아티스트에는 적용되지 않습니다.
-- **조회 실패 시 ReplayGain만 반영**: 파일명·폴더명으로도 태그를 찾지 못하면 파일명과 태그는 건드리지 않고 **ReplayGain만 반영**합니다.
-  - `move` 모드: 원본 위치에서 제자리 ReplayGain 적용
-  - `copy` 모드(입력 폴더가 `:ro`인 경우): `output/_untagged/<상대경로>`로 원본 그대로 복사 후 ReplayGain만 적용
 
 ### 4. 태그(Vorbis Comment) 일관화 & ReplayGain (Track & Album)
 - 한글 자소 분리(NFD → NFC) 통일, 공백·빈 태그 정리, `TRACKNUMBER`/`TRACKTOTAL`·`DISCNUMBER`/`DISCTOTAL` 분리, `DATE` 표준화, 다중 아티스트 폴더 `Various Artist` 통합, 임베디드 커버 아트 보존.

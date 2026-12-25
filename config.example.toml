@@ -41,11 +41,12 @@ migrate_legacy_totals = true
 prune_unknown_tags = false
 
 [lookup]
-# 태그가 누락된 파일은 파일명·폴더명 기반으로 온라인 조회 활성화
+# 온라인 메타데이터 조회 활성화 (정상 태그도 태그 기반으로 조회, 깨짐/누락/읽기불가 태그는 파일명·폴더명 기반 조회)
 enabled = true
-# true(또는 CLI --force-lookup)로 설정하면 기존 태그가 이미 있는 파일도 iTunes->Discogs->MusicBrainz로 강제 갱신
-# (온라인에서 못 찾은 파일은 기존 태그를 안전하게 그대로 유지합니다)
-force_update = false
+# true(기본값): 정상 태그가 있는 파일도 TAG 정보로 iTunes->Discogs->MusicBrainz 조회 후 갱신
+# false(또는 CLI --missing-only): 누락·깨진·읽기불가 태그 파일만 온라인 조회
+# (온라인에서 못 찾거나 원어 태그를 못 찾은 경우 기존 태그/파일명을 안전하게 유지합니다)
+force_update = true
 # 조회 우선순위: iTunes(무료·무인증) -> Discogs(토큰 선택) -> MusicBrainz(무료·무인증)
 # 일본어 원문(JP)이 없는 결과만 나오면 마지막 MusicBrainz까지 모두 확인한 뒤 최종 반영합니다.
 providers = ["itunes", "discogs", "musicbrainz"]

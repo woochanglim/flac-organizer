@@ -107,8 +107,8 @@ class LookupConfig:
 
     # Enable online lookup when core tags are missing (and Japanese artist resolution)
     enabled: bool = True
-    # Force online lookup (iTunes -> Discogs -> MusicBrainz) even when tags already exist
-    force_update: bool = False
+    # Search iTunes -> Discogs -> MusicBrainz even when tags are already complete (default: True)
+    force_update: bool = True
     # Ordered list of metadata providers: "itunes", "discogs", "musicbrainz"
     providers: list[str] = field(default_factory=lambda: ["itunes", "discogs", "musicbrainz"])
     # Storefronts queried for iTunes Search API (JP first for Japanese original script, KR for Korean releases)
@@ -121,7 +121,7 @@ class LookupConfig:
     normalize_japanese_artist: bool = True
     # Optional Discogs Personal Access Token (falls back to DISCOGS_TOKEN env var)
     discogs_token: str | None = None
-    user_agent: str = "flac-organizer/1.7.0 (https://github.com/woochanglim/flac-organizer)"
+    user_agent: str = "flac-organizer/1.8.0 (https://github.com/woochanglim/flac-organizer)"
     timeout_seconds: float = 10.0
     rate_limit_seconds: float = 1.1
     max_retries: int = 2
