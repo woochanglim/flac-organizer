@@ -1449,6 +1449,197 @@ def test_tag_write_failure_prevents_filename_change(tmp_path: Path, monkeypatch:
     assert not list(alb_dir_c.glob(".flac_org_stage_*")) if alb_dir_c.exists() else True
 
 
+def test_native_existing_tags_preserved_over_non_native_online_lookup(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+
+    # 1) Japanese native existing tags -> online only returns romanized/English
+    _make_real_flac(
+        inbox / "jp_orig" / "raw_01.flac",
+        {
+            "albumartist": "米津玄師",
+            "artist": "Kenshi Yonezu",
+            "album": "馬と鹿",
+            "date": "2019-09-11",
+            "tracknumber": "1",
+            "title": "馬と鹿",
+        },
+    )
+    # 2) Korean native existing tags -> online only returns English
+    _make_real_flac(
+        inbox / "kr_orig" / "raw_01.flac",
+        {
+            "artist": "아이유",
+            "album": "꽃갈피",
+            "date": "2014-05-16",
+            "tracknumber": "1",
+            "title": "나의 옛날 이야기",
+        },
+    )
+    # 3) Per-field native protection: existing TITLE is Japanese, online has JP artist + English TITLE
+    _make_real_flac(
+        inbox / "jp_partial" / "raw_01.flac",
+        {
+            "albumartist": "米津玄師",
+            "artist": "米津玄師",
+            "album": "STRAY SHEEP",
+            "date": "2020",
+            "tracknumber": "1",
+            "title": "カムパネルラ",
+        },
+    )
+
+    def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        # Online only has English/romanized results for jp_orig and kr_orig
+        if "itunes.apple.com/search" in url and "%E9%A6%AC" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 101,
+                        "artistName": "Kenshi Yonezu",
+                        "collectionName": "Uma to Shika",
+                        "trackCount": 1,
+                        "releaseDate": "2019-09-11T07:00:00Z",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=101" in url:
+            return {
+                "resultCount": 2,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 101},
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "Uma to Shika",
+                        "artistName": "Kenshi Yonezu",
+                        "trackNumber": 1,
+                        "trackCount": 1,
+                        "discNumber": 1,
+                        "discCount": 1,
+                    },
+                ],
+            }
+        if "itunes.apple.com/search" in url and "%EA%BD%83" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 202,
+                        "artistName": "IU",
+                        "collectionName": "A Flower Bookmark",
+                        "trackCount": 1,
+                        "releaseDate": "2014-05-16T07:00:00Z",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=202" in url:
+            return {
+                "resultCount": 2,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 202},
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "My Old Story",
+                        "artistName": "IU",
+                        "trackNumber": 1,
+                        "trackCount": 1,
+                        "discNumber": 1,
+                        "discCount": 1,
+                    },
+                ],
+            }
+        # For jp_partial: online has JP artist + English track title ("Campanella") + exact date
+        if "itunes.apple.com/search" in url and "STRAY" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 303,
+                        "artistId": 506704894,
+                        "artistName": "米津玄師",
+                        "collectionName": "STRAY SHEEP",
+                        "trackCount": 1,
+                        "releaseDate": "2020-08-05T07:00:00Z",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=303" in url:
+            return {
+                "resultCount": 2,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 303},
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "Campanella",
+                        "artistName": "米津玄師",
+                        "artistId": 506704894,
+                        "trackNumber": 1,
+                        "trackCount": 1,
+                        "discNumber": 1,
+                        "discCount": 1,
+                        "releaseDate": "2020-08-05T07:00:00Z",
+                    },
+                ],
+            }
+        if "musicbrainz.org/ws/2/artist" in url:
+            if "%E7%B1%B3%E6%B4%A5" in url or "Yonezu" in url:
+                return {
+                    "artists": [
+                        {
+                            "id": "art-yonezu",
+                            "score": 100,
+                            "name": "米津玄師",
+                            "country": "JP",
+                            "aliases": [{"name": "Kenshi Yonezu", "locale": "en", "primary": True}],
+                        }
+                    ]
+                }
+            return {"artists": []}
+        return {}
+
+    cfg = OrganizerConfig(mode="copy")
+    cfg.lookup.force_update = True
+    report = organize_library(
+        inbox,
+        library,
+        cfg,
+        lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_http),
+    )
+
+    assert not report.errors
+
+    # 1) Japanese native tags kept & filename formatted using native Japanese tags!
+    jp_out = library / "米津玄師" / "[2019.09.11] 馬と鹿 [16Bit-44.1kHz]" / "01. 馬と鹿.flac"
+    assert jp_out.is_file()
+    assert FLAC(jp_out)["ALBUM"] == ["馬と鹿"]
+    assert FLAC(jp_out)["TITLE"] == ["馬と鹿"]
+    assert FLAC(jp_out)["ALBUMARTIST"] == ["米津玄師"]
+
+    # 2) Korean native tags kept & filename formatted using native Korean tags!
+    kr_out = library / "아이유" / "[2014.05.16] 꽃갈피 [16Bit-44.1kHz]" / "01. 나의 옛날 이야기.flac"
+    assert kr_out.is_file()
+    assert FLAC(kr_out)["ALBUM"] == ["꽃갈피"]
+    assert FLAC(kr_out)["TITLE"] == ["나의 옛날 이야기"]
+    assert FLAC(kr_out)["ALBUMARTIST"] == ["아이유"]
+    assert FLAC(kr_out)["ARTIST"] == ["아이유"]
+
+    # 3) Per-field native protection: native Japanese TITLE preserved while DATE & JP artist rule updated!
+    partial_out = library / "米津玄師" / "[2020.08.05] STRAY SHEEP [16Bit-44.1kHz]" / "01. カムパネルラ.flac"
+    assert partial_out.is_file()
+    assert FLAC(partial_out)["TITLE"] == ["カムパネルラ"]
+    assert FLAC(partial_out)["DATE"] == ["2020-08-05"]
+    assert FLAC(partial_out)["ALBUMARTIST"] == ["米津玄師"]
+    assert FLAC(partial_out)["ARTIST"] == ["Kenshi Yonezu"]
+
+
+
 
 
 

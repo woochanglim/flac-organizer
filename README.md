@@ -28,6 +28,7 @@
 ### 3. 누락 태그 온라인 자동 보완 (iTunes → Discogs → MusicBrainz) & 일본어·일본 아티스트 규칙
 - 핵심 태그(`ARTIST`/`ALBUMARTIST`, `ALBUM`, `TITLE`, `TRACKNUMBER`)가 없는 파일은 **폴더명과 파일명에서 힌트를 추출**해 **iTunes (Apple Music JP/KR) → Discogs → MusicBrainz** 순서로 자동 조회합니다.
   - **`--force-lookup` (또는 `config.toml`의 `lookup.force_update = true`)**: 기존 태그가 이미 있는 파일도 iTunes → Discogs → MusicBrainz로 강제 재조회해 최신 원문 태그·발매일·장르로 일괄 갱신합니다. (조회 실패 시 기존 태그를 유지하고 가사·커버 아트도 보존합니다.)
+  - **항상 원어 최우선**: 기존 태그가 원어(일본어·한국어 등 비라틴 문자)인데 iTunes·Discogs·MusicBrainz에서 원어 태그를 찾지 못하고 영문/로마자 결과만 나온 경우, **기존 원어 태그를 절대 영문으로 덮어쓰지 않고 유지**하며 그 원어 태그에 맞춰 파일명을 정리합니다.
   - **iTunes (JP/KR)** 및 **MusicBrainz**는 별도 API 키 없이 무료로 동작하며, **Discogs**는 `DISCOGS_TOKEN` 환경변수 또는 `config.toml`의 `lookup.discogs_token`을 설정하면 활성화됩니다.
   - **일본어 원문 끝까지 검증**: 앞선 소스(iTunes/Discogs)에서 영문/로마자 결과만 나온 경우 바로 확정하지 않고 **마지막 MusicBrainz까지 모두 확인**해 일본어 원문 릴리스가 있으면 원문으로 업그레이드하고, 없으면 최우선 소스(iTunes → Discogs → MusicBrainz 순)의 결과를 최종 반영합니다. (한국어 한글 앨범은 iTunes KR에서 즉시 매칭됩니다.)
 - **일본인 아티스트 표기 규칙**:

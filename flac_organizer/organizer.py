@@ -20,7 +20,16 @@ from .audio import (
     write_audio_tags,
 )
 from .config import OrganizerConfig
-from .lookup import MetadataLookupClient, TrackHints, TrackLookupResult, extract_hints_from_path
+from .lookup import (
+    MetadataLookupClient,
+    TrackHints,
+    TrackLookupResult,
+    extract_hints_from_path,
+    has_hangul,
+    has_japanese_script,
+    has_non_latin_script,
+    is_latin_only,
+)
 from .naming import (
     build_relative_target,
     extract_naming_fields,
@@ -394,36 +403,85 @@ def _missing_core_tags(
     return missing
 
 
+def _tags_native_script_kind(tags: dict[str, list[str]]) -> str | None:
+    """Detect whether core text tags contain a native non-Latin script ('jp', 'kr', 'other', or None)."""
+    upper = {k.upper(): v for k, v in tags.items()}
+    texts = [
+        val
+        for key in ("TITLE", "ALBUM", "ALBUMARTIST", "ARTIST")
+        if (val := extract_first(upper, key))
+    ]
+    if any(has_hangul(t) for t in texts):
+        return "kr"
+    if any(has_japanese_script(t) for t in texts):
+        return "jp"
+    if any(has_non_latin_script(t) for t in texts):
+        return "other"
+    return None
+
+
+def _has_matching_native_script(tags: dict[str, list[str]], kind: str) -> bool:
+    """Return True if tags contain the requested native script kind ('jp', 'kr', or 'other')."""
+    upper = {k.upper(): v for k, v in tags.items()}
+    texts = [
+        val
+        for key in ("TITLE", "ALBUM", "ALBUMARTIST", "ARTIST")
+        if (val := extract_first(upper, key))
+    ]
+    if kind == "kr":
+        return any(has_hangul(t) for t in texts)
+    if kind == "jp":
+        return any(has_japanese_script(t) for t in texts)
+    return any(has_non_latin_script(t) for t in texts)
+
+
 def _merge_lookup_tags(
     original_raw: dict[str, list[str]],
     lookup_tags: dict[str, list[str]],
+    allow_en_artist_for_jp: bool = False,
 ) -> dict[str, list[str]]:
-    """Merge online lookup tags onto existing tags while preserving extra tags (e.g. ReplayGain, lyrics)."""
+    """Merge online lookup tags onto existing tags while always prioritizing native-language tags.
+
+    Never overwrites an existing native (non-Latin) TITLE, ALBUM, ALBUMARTIST, or non-JP ARTIST
+    with a Latin-only / romanized value from online lookup.
+    """
     merged: dict[str, list[str]] = {}
     for k, vals in original_raw.items():
         uk = k.upper()
         cleaned = [v for v in vals if str(v).strip()]
         if cleaned:
             merged[uk] = list(cleaned)
+
     for k, vals in lookup_tags.items():
         uk = k.upper()
         cleaned = [v for v in vals if str(v).strip()]
-        if cleaned:
-            if uk not in merged or uk in (
-                "TITLE",
-                "ALBUM",
-                "ARTIST",
-                "ALBUMARTIST",
-                "DATE",
-                "TRACKNUMBER",
-                "TRACKTOTAL",
-                "DISCNUMBER",
-                "DISCTOTAL",
-                "GENRE",
-                "MUSICBRAINZ_ALBUMID",
-                "MUSICBRAINZ_TRACKID",
-            ):
-                merged[uk] = list(cleaned)
+        if not cleaned:
+            continue
+
+        # Native-language priority guard: never downgrade an existing native field to Latin-only
+        if uk in ("TITLE", "ALBUM", "ALBUMARTIST", "ARTIST") and uk in merged:
+            existing_val = merged[uk][0]
+            new_val = cleaned[0]
+            if has_non_latin_script(existing_val) and is_latin_only(new_val):
+                # Exception: Japanese artist rule intentionally sets ARTIST to English while ALBUMARTIST stays Kanji/JP
+                if not (uk == "ARTIST" and allow_en_artist_for_jp):
+                    continue
+
+        if uk not in merged or uk in (
+            "TITLE",
+            "ALBUM",
+            "ARTIST",
+            "ALBUMARTIST",
+            "DATE",
+            "TRACKNUMBER",
+            "TRACKTOTAL",
+            "DISCNUMBER",
+            "DISCTOTAL",
+            "GENRE",
+            "MUSICBRAINZ_ALBUMID",
+            "MUSICBRAINZ_TRACKID",
+        ):
+            merged[uk] = list(cleaned)
     return merged
 
 
@@ -610,26 +668,48 @@ def organize_library(
                 had_complete_tags = not _missing_core_tags(
                     it.working_tags, cfg, is_disc_image=it.spec.is_disc_image
                 )
+                existing_native_kind = _tags_native_script_kind(it.original_raw_tags)
                 res = lookup_results.get(it.source)
                 if res and res.provider != "not_found" and res.tags:
-                    it.working_tags = _merge_lookup_tags(it.original_raw_tags, res.tags)
-                    it.tag_source = res.provider
-                    it.lookup_detail = (
-                        f"{res.detail} [force-updated]"
-                        if (cfg.lookup.force_update and had_complete_tags)
-                        else res.detail
-                    )
-                    it.jp_artist_status = res.jp_artist_status
-                    it.jp_artist_detail = res.jp_artist_detail
-                    album_raw = extract_first(it.working_tags, "ALBUM") or ""
-                    it.album_key = (it.source.parent, clean_string(album_raw, cfg.tags).lower())
-                    logger.info(
-                        "[LOOKUP OK] %s -> %s (%s) [jp_artist=%s]",
-                        it.source.name,
-                        res.provider,
-                        it.lookup_detail,
-                        res.jp_artist_status,
-                    )
+                    if (
+                        had_complete_tags
+                        and existing_native_kind is not None
+                        and not _has_matching_native_script(res.tags, existing_native_kind)
+                    ):
+                        it.tag_source = "existing"
+                        it.lookup_detail = (
+                            f"online ({res.provider}) had no native ({existing_native_kind}) tags "
+                            "-> kept existing native tags"
+                        )
+                        logger.info(
+                            "[LOOKUP KEPT NATIVE] %s -> %s",
+                            it.source.name,
+                            it.lookup_detail,
+                        )
+                    else:
+                        allow_en_jp = res.jp_artist_status in ("applied", "already_compliant")
+                        it.working_tags = _merge_lookup_tags(
+                            it.original_raw_tags,
+                            res.tags,
+                            allow_en_artist_for_jp=allow_en_jp,
+                        )
+                        it.tag_source = res.provider
+                        it.lookup_detail = (
+                            f"{res.detail} [force-updated]"
+                            if (cfg.lookup.force_update and had_complete_tags)
+                            else res.detail
+                        )
+                        it.jp_artist_status = res.jp_artist_status
+                        it.jp_artist_detail = res.jp_artist_detail
+                        album_raw = extract_first(it.working_tags, "ALBUM") or ""
+                        it.album_key = (it.source.parent, clean_string(album_raw, cfg.tags).lower())
+                        logger.info(
+                            "[LOOKUP OK] %s -> %s (%s) [jp_artist=%s]",
+                            it.source.name,
+                            res.provider,
+                            it.lookup_detail,
+                            res.jp_artist_status,
+                        )
                 else:
                     miss_detail = res.detail if res else "no online match"
                     if had_complete_tags:
@@ -651,27 +731,49 @@ def organize_library(
             had_complete_tags = not _missing_core_tags(
                 it.working_tags, cfg, is_disc_image=it.spec.is_disc_image
             )
+            existing_native_kind = _tags_native_script_kind(it.original_raw_tags)
             hint = extract_hints_from_path(it.source, input_dir, it.working_tags)
             res = client.lookup_disc_image(hint)
             if res.provider != "not_found" and res.tags:
-                it.working_tags = _merge_lookup_tags(it.original_raw_tags, res.tags)
-                it.tag_source = res.provider
-                it.lookup_detail = (
-                    f"{res.detail} [force-updated]"
-                    if (cfg.lookup.force_update and had_complete_tags)
-                    else res.detail
-                )
-                it.jp_artist_status = res.jp_artist_status
-                it.jp_artist_detail = res.jp_artist_detail
-                album_raw = extract_first(it.working_tags, "ALBUM") or ""
-                it.album_key = (it.source.parent, clean_string(album_raw, cfg.tags).lower())
-                logger.info(
-                    "[LOOKUP OK] %s -> %s (%s) [jp_artist=%s]",
-                    it.source.name,
-                    res.provider,
-                    it.lookup_detail,
-                    res.jp_artist_status,
-                )
+                if (
+                    had_complete_tags
+                    and existing_native_kind is not None
+                    and not _has_matching_native_script(res.tags, existing_native_kind)
+                ):
+                    it.tag_source = "existing"
+                    it.lookup_detail = (
+                        f"online ({res.provider}) had no native ({existing_native_kind}) tags "
+                        "-> kept existing native tags"
+                    )
+                    logger.info(
+                        "[LOOKUP KEPT NATIVE] %s -> %s",
+                        it.source.name,
+                        it.lookup_detail,
+                    )
+                else:
+                    allow_en_jp = res.jp_artist_status in ("applied", "already_compliant")
+                    it.working_tags = _merge_lookup_tags(
+                        it.original_raw_tags,
+                        res.tags,
+                        allow_en_artist_for_jp=allow_en_jp,
+                    )
+                    it.tag_source = res.provider
+                    it.lookup_detail = (
+                        f"{res.detail} [force-updated]"
+                        if (cfg.lookup.force_update and had_complete_tags)
+                        else res.detail
+                    )
+                    it.jp_artist_status = res.jp_artist_status
+                    it.jp_artist_detail = res.jp_artist_detail
+                    album_raw = extract_first(it.working_tags, "ALBUM") or ""
+                    it.album_key = (it.source.parent, clean_string(album_raw, cfg.tags).lower())
+                    logger.info(
+                        "[LOOKUP OK] %s -> %s (%s) [jp_artist=%s]",
+                        it.source.name,
+                        res.provider,
+                        it.lookup_detail,
+                        res.jp_artist_status,
+                    )
             else:
                 if had_complete_tags:
                     it.tag_source = "existing"

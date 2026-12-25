@@ -84,6 +84,16 @@ def is_latin_only(text: str) -> bool:
     return not (has_kana(text) or has_kanji(text) or has_hangul(text))
 
 
+def has_non_latin_script(text: str) -> bool:
+    """Return True if text contains native non-Latin letters (Japanese, Korean, CJK, Cyrillic, etc.)."""
+    if has_japanese_script(text) or has_hangul(text):
+        return True
+    for ch in text:
+        if unicodedata.category(ch).startswith("L") and "LATIN" not in unicodedata.name(ch, ""):
+            return True
+    return False
+
+
 def _flip_sort_name(sort_name: str) -> str | None:
     """Convert MusicBrainz 'Yonezu, Kenshi' -> 'Kenshi Yonezu' when safe."""
     cleaned = sort_name.strip()
