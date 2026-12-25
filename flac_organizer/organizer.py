@@ -353,6 +353,27 @@ def _safe_copy(src: Path, dst: Path) -> None:
     shutil.copy2(str(src), str(dst))
 
 
+def _verify_tags_updated(path: Path, expected_tags: dict[str, list[str]]) -> None:
+    """Read back tags from path and confirm core written tags persisted before renaming."""
+    _, actual = read_audio_info_and_tags(path)
+    for key in ("TITLE", "ALBUM", "ARTIST", "ALBUMARTIST"):
+        exp_vals = expected_tags.get(key)
+        if exp_vals and exp_vals[0]:
+            act_vals = actual.get(key)
+            if not act_vals or act_vals[0] != exp_vals[0]:
+                raise RuntimeError(
+                    f"Tag verification failed for {key}: expected {exp_vals[0]!r}, got {act_vals!r}"
+                )
+    for num_key in ("TRACKNUMBER", "DISCNUMBER"):
+        exp_vals = expected_tags.get(num_key)
+        if exp_vals and exp_vals[0].isdigit():
+            act_vals = actual.get(num_key)
+            if not act_vals or not act_vals[0].isdigit() or int(act_vals[0]) != int(exp_vals[0]):
+                raise RuntimeError(
+                    f"Tag verification failed for {num_key}: expected {exp_vals[0]!r}, got {act_vals!r}"
+                )
+
+
 def _missing_core_tags(
     tags: dict[str, list[str]],
     cfg: OrganizerConfig,
@@ -935,8 +956,8 @@ def organize_library(
     if cfg.include_sidecars:
         _plan_sidecars(planned_tracks, report)
 
-    # 8. Execute normal track file operations + tag writes
-    file_step_label = "파일 정리 & 태그 기록 (미리보기)" if cfg.dry_run else "파일 정리 & 태그 기록"
+    # 8. Execute tag writes FIRST (verified), then commit filename/path rename or copy
+    file_step_label = "태그 기록 & 파일 정리 (미리보기)" if cfg.dry_run else "태그 기록 & 파일 정리"
     prog.start_step(4, total_steps, file_step_label, len(planned_tracks) + len(rg_only_tracks))
     file_done = 0
 
@@ -977,10 +998,10 @@ def organize_library(
 
         if cfg.dry_run:
             actions: list[str] = []
-            if needs_file_op:
-                actions.append(cfg.mode)
             if needs_tag_write:
                 actions.append(f"update {len(plan.tag_diffs)} tag(s)")
+            if needs_file_op:
+                actions.append(cfg.mode)
             plan.status = "planned"
             plan.action_level = "full" if cfg.replaygain.enabled else "tag_and_path_only"
             plan.message = ", ".join(actions)
@@ -990,21 +1011,46 @@ def organize_library(
             continue
 
         try:
-            if cfg.mode == "copy":
-                _safe_copy(plan.source, plan.destination)
+            if cfg.mode == "move":
+                # Tag-first guarantee: write and verify tags BEFORE renaming/moving the file.
+                if needs_tag_write:
+                    write_audio_tags(plan.source, plan.normalized_tags)
+                    _verify_tags_updated(plan.source, plan.normalized_tags)
+                if needs_file_op:
+                    _safe_move(plan.source, plan.destination)
             else:
-                _safe_move(plan.source, plan.destination)
-
-            if needs_tag_write:
-                write_audio_tags(plan.destination, plan.normalized_tags)
+                # Copy mode (source may be :ro): stage copy -> write & verify tags -> atomic rename to final filename.
+                if needs_file_op and needs_tag_write:
+                    plan.destination.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_stage = (
+                        plan.destination.parent
+                        / f".flac_org_stage_{uuid.uuid4().hex}{plan.destination.suffix}"
+                    )
+                    try:
+                        shutil.copy2(str(plan.source), str(tmp_stage))
+                        write_audio_tags(tmp_stage, plan.normalized_tags)
+                        _verify_tags_updated(tmp_stage, plan.normalized_tags)
+                        shutil.move(str(tmp_stage), str(plan.destination))
+                    except Exception:
+                        if tmp_stage.exists():
+                            try:
+                                tmp_stage.unlink()
+                            except OSError:
+                                pass
+                        raise
+                elif needs_file_op:
+                    _safe_copy(plan.source, plan.destination)
+                elif needs_tag_write:
+                    write_audio_tags(plan.destination, plan.normalized_tags)
+                    _verify_tags_updated(plan.destination, plan.normalized_tags)
 
             plan.status = "done"
             plan.action_level = "full" if cfg.replaygain.enabled else "tag_and_path_only"
             actions_done: list[str] = []
-            if needs_file_op:
-                actions_done.append("copied" if cfg.mode == "copy" else "moved")
             if needs_tag_write:
                 actions_done.append(f"updated {len(plan.tag_diffs)} tag(s)")
+            if needs_file_op:
+                actions_done.append("copied" if cfg.mode == "copy" else "moved")
             plan.message = ", ".join(actions_done)
             touched_albums[plan.album_dir].append((plan.destination, plan))
         except Exception as exc:

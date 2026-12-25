@@ -1379,28 +1379,31 @@ def test_step_progress_percentage_reporting(tmp_path: Path) -> None:
     )
     (inbox / "alb" / "cover.jpg").write_bytes(b"IMG")
 
-    # 1) Non-TTY (Docker log style)
-    buf = io.StringIO()
-    prog = ProgressReporter(stream=buf, enabled=True, force_tty=False)
+    # 1) Default inline=True: updates same line (\r\x1b[2K) within each step, exactly 1 newline per step (6 total!)
+    inline_buf = io.StringIO()
+    prog = ProgressReporter(stream=inline_buf, enabled=True, inline=True)
     report = organize_library(inbox, library, _offline_cfg(mode="copy"), progress=prog)
     assert not report.errors
 
-    out = buf.getvalue()
+    out = inline_buf.getvalue()
+    assert out.count("\n") == 6
     for step_num in range(1, 7):
         assert f"[Step {step_num}/6]" in out
+    assert "\r\x1b[2K[Step 1/6]" in out
     assert " 50.0% (1/2)" in out
     assert "100.0% (2/2" in out
     assert "100.0% (1/1" in out
 
-    # 2) TTY progress bar style uses carriage return
-    tty_buf = io.StringIO()
-    tty_prog = ProgressReporter(stream=tty_buf, enabled=True, force_tty=True)
-    tty_prog.start_step(1, 6, "테스트", 2)
-    tty_prog.update(1, "a.flac")
-    tty_prog.update(2, "b.flac")
-    tty_prog.finish_step()
-    assert "\r[Step 1/6]" in tty_buf.getvalue()
-    assert "100.0% (2/2" in tty_buf.getvalue()
+    # 2) Plain line mode (--plain-progress) has no ANSI escape codes
+    plain_buf = io.StringIO()
+    plain_prog = ProgressReporter(stream=plain_buf, enabled=True, inline=False)
+    plain_prog.start_step(1, 6, "테스트", 2)
+    plain_prog.update(1, "a.flac")
+    plain_prog.update(2, "b.flac")
+    plain_prog.finish_step()
+    assert "\r" not in plain_buf.getvalue()
+    assert " 50.0% (1/2)" in plain_buf.getvalue()
+    assert "100.0% (2/2" in plain_buf.getvalue()
 
     # 3) Disabled progress emits nothing
     silent_buf = io.StringIO()
@@ -1409,6 +1412,42 @@ def test_step_progress_percentage_reporting(tmp_path: Path) -> None:
     silent_prog.update(1)
     silent_prog.finish_step()
     assert silent_buf.getvalue() == ""
+
+
+def test_tag_write_failure_prevents_filename_change(tmp_path: Path, monkeypatch: Any) -> None:
+    import flac_organizer.organizer as org_mod
+
+    def boom_write_tags(path: Path, tags: dict[str, list[str]]) -> None:
+        raise OSError("simulated tag write failure")
+
+    monkeypatch.setattr(org_mod, "write_audio_tags", boom_write_tags)
+
+    # 1) Move mode: tag write fails -> file must stay at original path and NOT be renamed/moved
+    in_m = tmp_path / "in_move"
+    out_m = tmp_path / "out_move"
+    src_m = _make_real_flac(
+        in_m / "orig.flac",
+        {"artist": "Art", "album": "Alb", "date": "2024/01/01", "tracknumber": "1", "title": "Song"},
+    )
+    rep_m = organize_library(in_m, out_m, _offline_cfg(mode="move"))
+    assert len(rep_m.errors) == 1
+    assert src_m.is_file()
+    assert not (out_m / "Art" / "[2024.01.01] Alb [16Bit-44.1kHz]" / "01. Song.flac").exists()
+
+    # 2) Copy mode: tag write fails on staging copy -> final destination must NOT exist & staging file cleaned up
+    in_c = tmp_path / "in_copy"
+    out_c = tmp_path / "out_copy"
+    src_c = _make_real_flac(
+        in_c / "orig.flac",
+        {"artist": "Art", "album": "Alb", "date": "2024/01/01", "tracknumber": "1", "title": "Song"},
+    )
+    rep_c = organize_library(in_c, out_c, _offline_cfg(mode="copy"))
+    assert len(rep_c.errors) == 1
+    assert src_c.is_file()
+    alb_dir_c = out_c / "Art" / "[2024.01.01] Alb [16Bit-44.1kHz]"
+    assert not (alb_dir_c / "01. Song.flac").exists()
+    assert not list(alb_dir_c.glob(".flac_org_stage_*")) if alb_dir_c.exists() else True
+
 
 
 

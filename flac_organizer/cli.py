@@ -210,6 +210,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable per-step percentage progress display.",
     )
     out_group.add_argument(
+        "--plain-progress",
+        action="store_true",
+        help="Print progress as plain lines instead of updating the same line in place (useful when redirecting stderr to a file).",
+    )
+    out_group.add_argument(
         "--log-file",
         type=Path,
         default=None,
@@ -412,7 +417,11 @@ def main(argv: list[str] | None = None) -> int:
 
     log_file = args.log_file or (Path(cfg.log_file) if cfg.log_file else None)
     handlers = _configure_logging(log_file, verbose=args.verbose)
-    progress = ProgressReporter(stream=sys.stderr, enabled=not args.no_progress)
+    progress = ProgressReporter(
+        stream=sys.stderr,
+        enabled=not args.no_progress,
+        inline=not args.plain_progress,
+    )
 
     try:
         report = organize_library(args.input, output_dir, cfg, progress=progress)

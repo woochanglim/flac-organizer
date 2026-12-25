@@ -43,8 +43,9 @@
 - **`rsgain`** (EBU R128 / ReplayGain 2.0, `-18.0 LUFS`, True Peak, `-c p`) 기본 사용, 미설치 시 **`metaflac`** 자동 폴백. 멀티 디스크 포함 앨범 폴더 전체 단위로 Track/Album Gain 일관 계산.
 
 ### 5. 스텝별 실시간 진행률(%) & 상세 로그 / JSON 리포트
-- 실행 중 6단계(`[Step 1/6]` ~ `[Step 6/6]`)별로 진행 막대와 진행률(`%`, 처리 수/전체 수, 소요 시간)을 실시간 출력합니다 (`--no-progress`로 비활성화 가능):
-  - `Step 1/6` 오디오 스캔 & 메타데이터 읽기 → `Step 2/6` 온라인 태그 조회 → `Step 3/6` 태그 정규화 & 아티스트 규칙 → `Step 4/6` 파일 정리 & 태그 기록 → `Step 5/6` 동반 파일(Sidecar) 정리 → `Step 6/6` ReplayGain 계산
+- 실행 중 6단계(`[Step 1/6]` ~ `[Step 6/6]`)별로 **동일 스텝 내에서는 한 줄을 실시간 갱신**하고, 스텝이 완료될 때만 줄바꿈하여 깔끔하게 표시합니다 (`--plain-progress`로 줄별 출력, `--no-progress`로 비활성화 가능):
+  - `Step 1/6` 오디오 스캔 & 메타데이터 읽기 → `Step 2/6` 온라인 태그 조회 → `Step 3/6` 태그 정규화 & 아티스트 규칙 → `Step 4/6` **태그 기록·검증 후 파일명/폴더 정리** → `Step 5/6` 동반 파일(Sidecar) 정리 → `Step 6/6` ReplayGain 계산
+- 파일명 변경/이동은 항상 **태그 기록 및 재읽기 검증이 성공한 뒤**에만 확정되므로, 태그 쓰기 실패 시 파일명이 바뀌거나 깨진 복사본이 남지 않습니다.
 - `--log-file`과 `--report`에 각 파일이 **어느 단계까지 반영되었는지** 명확히 기록합니다:
   - `action_level`: `full` (태그+경로+ReplayGain 전체 반영) / `replaygain_only` (태그 미발견 → ReplayGain만 반영) / `tag_and_path_only` / `unchanged` / `error`
   - `tag_source`: `existing` / `itunes` / `discogs` / `musicbrainz` / `not_found`
