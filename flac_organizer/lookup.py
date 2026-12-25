@@ -252,13 +252,51 @@ class JapaneseArtistResolution:
 class TrackLookupResult:
     """Resolved metadata tags for a single track from an online provider."""
 
-    provider: str  # "musicbrainz" | "discogs" | "not_found"
+    provider: str  # "itunes" | "discogs" | "musicbrainz" | "not_found"
     tags: dict[str, list[str]] = field(default_factory=dict)
     score: float = 0.0
     release_id: str | None = None
     detail: str = ""
     jp_artist_status: str = "not_applicable"
     jp_artist_detail: str = ""
+    album_track_count: int = 0
+
+
+def track_count_proximity_score(album_track_count: int, expected_track_count: int) -> float:
+    """Score [0.0..1.0] how closely a candidate album's total track count matches the folder track count.
+
+    Strongly prefers exact track-count matches (1.0), gracefully scores deluxe/bonus editions
+    slightly larger than the folder, and heavily penalizes 1-track singles or undersized EPs
+    when matching multi-track album folders.
+    """
+    if expected_track_count <= 0 or album_track_count <= 0:
+        return 0.5
+    if album_track_count == expected_track_count:
+        return 1.0
+    if album_track_count > expected_track_count:
+        diff = album_track_count - expected_track_count
+        if diff <= 3:
+            return max(0.15, 0.90 - 0.08 * diff)
+        return max(0.05, 0.70 * (expected_track_count / album_track_count))
+    # Album has fewer tracks than the folder (cannot contain all folder tracks)
+    if album_track_count == 1 and expected_track_count >= 3:
+        return 0.02
+    ratio = album_track_count / expected_track_count
+    return max(0.05, 0.75 * ratio - 0.12)
+
+
+@dataclass
+class FolderLookupState:
+    """Whole-folder lookup state tracking the best cohesive album match across providers."""
+
+    best_provider: str | None = None
+    best_matched: dict[Path, TrackLookupResult] = field(default_factory=dict)
+    best_album_track_count: int = 0
+    best_proximity: float = 0.0
+    best_has_jp: bool = False
+    best_has_native: bool = False
+    best_avg_score: float = 0.0
+    finalized: bool = False
 
 
 def _clean_tag_hint(upper: dict[str, list[str]], *keys: str) -> str | None:
@@ -1070,52 +1108,119 @@ class MetadataLookupClient:
             return self._lookup_disc_image_discogs(hint, album_hint, artist_hint)
         return None
 
-    def merge_provider_results(
+    def _album_match_rank(
         self,
         matched: dict[Path, TrackLookupResult],
-        final_results: dict[Path, TrackLookupResult],
-        provisional_results: dict[Path, TrackLookupResult],
+        total_tracks: int,
+    ) -> tuple[int, float, int, float]:
+        """Rank a cohesive album match for a folder: (matched_count, track_count_proximity, native_flag, avg_score)."""
+        if not matched:
+            return (0, 0.0, 0, 0.0)
+        m_cnt = len(matched)
+        alb_cnt = max((r.album_track_count for r in matched.values()), default=0)
+        prox = track_count_proximity_score(alb_cnt, total_tracks)
+        has_jp = any(_result_has_jp_original(r) for r in matched.values())
+        has_kr = any(_result_has_hangul(r) for r in matched.values())
+        native_flag = 1 if (not self.cfg.prefer_japanese_script or has_jp or has_kr) else 0
+        avg_score = sum(r.score for r in matched.values()) / m_cnt
+        return (m_cnt, round(prox, 4), native_flag, round(avg_score, 4))
+
+    def update_folder_lookup_state(
+        self,
+        state: FolderLookupState,
+        provider: str,
+        matched: dict[Path, TrackLookupResult],
+        total_tracks: int,
     ) -> int:
-        """Merge a provider's matches into final/provisional dicts following JP-original rules.
+        """Compare a provider's whole-album match against the folder's best match so far.
 
-        Returns the number of tracks newly matched or upgraded by this provider.
+        Never splits tracks across providers piecemeal: the entire folder adopts the single
+        cohesive album with the best combination of matched track count, closest total album
+        track count, native JP/KR script, and track title similarity.
+
+        Returns len(matched) if this provider produced a usable album match (for progress stats).
         """
-        hits = 0
-        for path, res in matched.items():
-            has_jp = _result_has_jp_original(res)
-            has_kr = _result_has_hangul(res)
-            if not self.cfg.prefer_japanese_script or has_jp or has_kr:
-                prev = provisional_results.get(path)
-                if prev is not None and prev.provider != res.provider and has_jp:
-                    res.detail = f"{res.detail} [upgraded from {prev.provider} for JP original]"
-                final_results[path] = res
-                hits += 1
-            else:
-                # Keep highest-priority non-JP match provisionally while checking later providers for JP original
-                if path not in provisional_results:
-                    provisional_results[path] = res
-                    hits += 1
-        return hits
+        if not matched:
+            return 0
 
-    def finalize_provider_results(
+        m_cnt = len(matched)
+        alb_cnt = max((r.album_track_count for r in matched.values()), default=0)
+        prox = track_count_proximity_score(alb_cnt, total_tracks)
+        has_jp = any(_result_has_jp_original(r) for r in matched.values())
+        has_kr = any(_result_has_hangul(r) for r in matched.values())
+        has_native = (not self.cfg.prefer_japanese_script) or has_jp or has_kr
+        avg_score = sum(r.score for r in matched.values()) / m_cnt
+
+        prev_provider = state.best_provider
+        prev_cnt = len(state.best_matched)
+
+        should_replace = False
+        upgraded_jp = False
+
+        if prev_provider is None:
+            should_replace = True
+        elif m_cnt > prev_cnt:
+            # More tracks matched cohesively from one album
+            should_replace = True
+        elif m_cnt == prev_cnt:
+            if self.cfg.prefer_japanese_script and has_jp and not state.best_has_jp:
+                # Upgrade from non-JP match to Japanese original release
+                should_replace = True
+                upgraded_jp = prev_provider != provider
+            elif prox > state.best_proximity + 0.05 and (has_native or not state.best_has_native):
+                # Significantly closer total album track count to folder track count
+                should_replace = True
+            elif (
+                abs(prox - state.best_proximity) <= 0.05
+                and avg_score > state.best_avg_score + 0.05
+                and (has_native or not state.best_has_native)
+            ):
+                should_replace = True
+
+        if should_replace:
+            if upgraded_jp and prev_provider:
+                for res in matched.values():
+                    if "[upgraded from" not in res.detail:
+                        res.detail = f"{res.detail} [upgraded from {prev_provider} for JP original]"
+            state.best_provider = provider
+            state.best_matched = dict(matched)
+            state.best_album_track_count = alb_cnt
+            state.best_proximity = prox
+            state.best_has_jp = has_jp
+            state.best_has_native = has_native
+            state.best_avg_score = avg_score
+
+        # Finalize the folder only when ALL tracks matched cohesively, native script is satisfied,
+        # and the winning album's total track count is exact or within ±1 of the folder track count.
+        best_alb_cnt = state.best_album_track_count
+        count_is_close = best_alb_cnt == 0 or abs(best_alb_cnt - total_tracks) <= 1
+        if len(state.best_matched) == total_tracks and state.best_has_native and count_is_close:
+            state.finalized = True
+
+        return m_cnt
+
+    def finalize_folder_lookup_state(
         self,
         hints: list[TrackHints],
-        final_results: dict[Path, TrackLookupResult],
-        provisional_results: dict[Path, TrackLookupResult],
+        state: FolderLookupState,
         *,
         is_disc_image: bool = False,
     ) -> dict[Path, TrackLookupResult]:
-        """Produce final per-path TrackLookupResult after all configured providers have run."""
+        """Produce final per-path TrackLookupResult from the winning cohesive album state."""
         results: dict[Path, TrackLookupResult] = {}
         last_provider = self.cfg.providers[-1] if self.cfg.providers else ""
         for h in hints:
-            if h.source in final_results:
-                results[h.source] = final_results[h.source]
-            elif h.source in provisional_results:
-                prov = provisional_results[h.source]
-                if self.cfg.prefer_japanese_script and last_provider and prov.provider != last_provider:
-                    prov.detail = f"{prov.detail} [checked through {last_provider}, no JP original found]"
-                results[h.source] = prov
+            res = state.best_matched.get(h.source)
+            if res is not None:
+                if (
+                    self.cfg.prefer_japanese_script
+                    and not state.best_has_native
+                    and last_provider
+                    and res.provider != last_provider
+                    and "[checked through" not in res.detail
+                ):
+                    res.detail = f"{res.detail} [checked through {last_provider}, no JP original found]"
+                results[h.source] = res
             else:
                 prefix = "no disc image match" if is_disc_image else "no match"
                 results[h.source] = TrackLookupResult(
@@ -1128,26 +1233,22 @@ class MetadataLookupClient:
         self,
         folder_hints: list[TrackHints],
     ) -> dict[Path, TrackLookupResult]:
-        """Resolve tags across providers in priority order (default: iTunes -> Discogs -> MusicBrainz).
+        """Resolve a whole folder as one cohesive album across providers (iTunes -> Discogs -> MusicBrainz).
 
-        When prefer_japanese_script is True and an earlier provider returns a match
-        without Japanese original script (and not Korean Hangul), keep checking remaining
-        providers all the way through the last provider (e.g. MusicBrainz) to see if a
-        Japanese original release exists before committing the final result.
+        Prioritizes total track-count proximity first, then folder/filename title & album matching.
+        Never splits leftover tracks piecemeal across providers; sends the full folder to the next
+        provider until a complete, close-track-count, native-script album is confirmed.
         """
         self.refine_folder_hints(folder_hints)
-
-        final_results: dict[Path, TrackLookupResult] = {}
-        provisional_results: dict[Path, TrackLookupResult] = {}
+        state = FolderLookupState()
 
         for provider in self.cfg.providers:
-            candidates = [h for h in folder_hints if h.source not in final_results]
-            if not candidates:
+            if state.finalized:
                 break
-            matched = self.lookup_folder_tracks_provider(provider, candidates)
-            self.merge_provider_results(matched, final_results, provisional_results)
+            matched = self.lookup_folder_tracks_provider(provider, folder_hints)
+            self.update_folder_lookup_state(state, provider, matched, len(folder_hints))
 
-        return self.finalize_provider_results(folder_hints, final_results, provisional_results)
+        return self.finalize_folder_lookup_state(folder_hints, state)
 
     def lookup_disc_image(self, hint: TrackHints) -> TrackLookupResult:
         """Resolve album-level metadata (artist, album, date, disc) for an SACD .iso disc image."""
@@ -1158,19 +1259,15 @@ class MetadataLookupClient:
                 detail=f"no album hint for disc image (hints: {hint.summary()})",
             )
 
-        final_results: dict[Path, TrackLookupResult] = {}
-        provisional_results: dict[Path, TrackLookupResult] = {}
-
+        state = FolderLookupState()
         for provider in self.cfg.providers:
-            if hint.source in final_results:
+            if state.finalized:
                 break
             res = self.lookup_disc_image_provider(provider, hint)
             if res is not None:
-                self.merge_provider_results({hint.source: res}, final_results, provisional_results)
+                self.update_folder_lookup_state(state, provider, {hint.source: res}, 1)
 
-        return self.finalize_provider_results(
-            [hint], final_results, provisional_results, is_disc_image=True
-        )[hint.source]
+        return self.finalize_folder_lookup_state([hint], state, is_disc_image=True)[hint.source]
 
     def _lookup_disc_image_musicbrainz(
         self, hint: TrackHints, album_hint: str, artist_hint: str | None
@@ -1391,14 +1488,16 @@ class MetadataLookupClient:
 
         return aa, ar, jp_st, jp_dt
 
-    def _search_best_itunes_album(
+    def _search_itunes_album_candidates(
         self,
         album: str,
         artist: str | None,
         date_hint: str | None,
         expected_track_count: int,
         country: str,
-    ) -> dict[str, Any] | None:
+        max_candidates: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Search iTunes albums and return top candidates ranked by track-count proximity FIRST, then album/artist fit."""
         lang = _ITUNES_LANG_MAP.get(country, "en_us")
         term = f"{artist} {album}".strip() if artist else album
         params = urllib.parse.urlencode(
@@ -1408,7 +1507,7 @@ class MetadataLookupClient:
                 "entity": "album",
                 "country": country,
                 "lang": lang,
-                "limit": "10",
+                "limit": "25",
             }
         )
         data = self._get_json("itunes", f"{self.ITUNES_BASE}/search?{params}")
@@ -1424,7 +1523,7 @@ class MetadataLookupClient:
                     "entity": "album",
                     "country": country,
                     "lang": lang,
-                    "limit": "10",
+                    "limit": "25",
                 }
             )
             data = self._get_json("itunes", f"{self.ITUNES_BASE}/search?{params2}")
@@ -1434,9 +1533,10 @@ class MetadataLookupClient:
                 if r.get("wrapperType") == "collection"
             ]
         if not results:
-            return None
+            return []
 
-        def _score_album(item: dict[str, Any]) -> tuple[float, float]:
+        scored: list[tuple[float, float, dict[str, Any]]] = []
+        for item in results:
             col_name = _strip_itunes_suffix(str(item.get("collectionName") or ""))
             art_name = str(item.get("artistName") or "")
             alb_sim = _similarity(album, col_name)
@@ -1447,21 +1547,40 @@ class MetadataLookupClient:
             else:
                 base_sim = alb_sim * 0.7 + art_sim * 0.3
 
-            bonus = 0.0
+            if base_sim < self.cfg.min_match_score:
+                continue
+
+            tc = int(item.get("trackCount") or 0)
+            prox = track_count_proximity_score(tc, expected_track_count) if expected_track_count > 0 else 0.5
+            # Weight total track-count proximity FIRST alongside album/artist similarity
+            total = (prox * 0.55 + base_sim * 0.45) if expected_track_count > 0 else base_sim
             if self.cfg.prefer_japanese_script and country == "JP":
                 if has_japanese_script(col_name) or has_japanese_script(art_name):
-                    bonus += 0.20
+                    total += 0.18
             if date_hint and str(item.get("releaseDate") or "").startswith(date_hint[:4]):
-                bonus += 0.10
-            if expected_track_count > 0 and int(item.get("trackCount") or 0) == expected_track_count:
-                bonus += 0.12
-            return (base_sim + bonus, base_sim)
+                total += 0.08
+            scored.append((total, base_sim, item))
 
-        best = max(results, key=_score_album)
-        _, raw_sim = _score_album(best)
-        if raw_sim < self.cfg.min_match_score:
-            return None
-        return best
+        scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        return [item for _, _, item in scored[:max_candidates]]
+
+    def _search_best_itunes_album(
+        self,
+        album: str,
+        artist: str | None,
+        date_hint: str | None,
+        expected_track_count: int,
+        country: str,
+    ) -> dict[str, Any] | None:
+        cands = self._search_itunes_album_candidates(
+            album=album,
+            artist=artist,
+            date_hint=date_hint,
+            expected_track_count=expected_track_count,
+            country=country,
+            max_candidates=1,
+        )
+        return cands[0] if cands else None
 
     def _fetch_itunes_collection_tracks(self, collection_id: str, country: str) -> list[dict[str, Any]]:
         cache_key = (country, collection_id)
@@ -1486,93 +1605,99 @@ class MetadataLookupClient:
         *,
         on_track_progress: Callable[[Path, str], None] | None = None,
     ) -> dict[Path, TrackLookupResult]:
+        """Match the entire folder against the closest-track-count iTunes album (no piecemeal track splitting)."""
         countries = self._ordered_itunes_countries(hints_list)
         album_hint = next((h.album for h in hints_list if h.album), None)
         artist_hint = next(
             (h.albumartist or h.artist for h in hints_list if (h.albumartist or h.artist)), None
         )
         date_hint = next((h.date for h in hints_list if h.date), None)
+        total_tracks = len(hints_list)
 
-        final_matched: dict[Path, TrackLookupResult] = {}
-        provisional_matched: dict[Path, TrackLookupResult] = {}
+        best_matched: dict[Path, TrackLookupResult] = {}
+        best_rank = (0, 0.0, 0, 0.0)
 
+        def _consider(cand_matched: dict[Path, TrackLookupResult]) -> bool:
+            nonlocal best_matched, best_rank
+            if not cand_matched:
+                return False
+            rank = self._album_match_rank(cand_matched, total_tracks)
+            if rank > best_rank:
+                best_matched = cand_matched
+                best_rank = rank
+            # Stop early when we have a complete, native-script, exact-or-±1 track-count album!
+            alb_cnt = max((r.album_track_count for r in best_matched.values()), default=0)
+            return (
+                len(best_matched) == total_tracks
+                and best_rank[2] == 1
+                and (alb_cnt == 0 or abs(alb_cnt - total_tracks) <= 1)
+            )
+
+        # 1. Album-level search prioritizing closest total track count first, then album/title match
         if album_hint:
             for country in countries:
-                pending = [h for h in hints_list if h.source not in final_matched]
-                if not pending:
-                    break
-                best_album = self._search_best_itunes_album(
+                candidates = self._search_itunes_album_candidates(
                     album=album_hint,
                     artist=artist_hint,
                     date_hint=date_hint,
-                    expected_track_count=len(hints_list),
+                    expected_track_count=total_tracks,
                     country=country,
+                    max_candidates=3,
                 )
-                if best_album is None:
-                    continue
-                col_id = str(best_album.get("collectionId") or "")
-                if not col_id:
-                    continue
-                tracks = self._fetch_itunes_collection_tracks(col_id, country)
-                if not tracks:
-                    continue
-                matched = self._match_hints_to_itunes_tracks(
-                    pending, best_album, tracks, country, total_folder_tracks=len(hints_list)
-                )
-                for path, res in matched.items():
-                    if (
-                        not self.cfg.prefer_japanese_script
-                        or _result_has_jp_original(res)
-                        or _result_has_hangul(res)
-                    ):
-                        final_matched[path] = res
-                    elif path not in provisional_matched:
-                        provisional_matched[path] = res
+                done = False
+                for alb_obj in candidates:
+                    col_id = str(alb_obj.get("collectionId") or "")
+                    if not col_id:
+                        continue
+                    tracks = self._fetch_itunes_collection_tracks(col_id, country)
+                    if not tracks:
+                        continue
+                    matched = self._match_hints_to_itunes_tracks(
+                        hints_list, alb_obj, tracks, country, total_folder_tracks=total_tracks
+                    )
+                    if _consider(matched):
+                        done = True
+                        break
+                if done:
+                    break
 
-        # Merge provisional album matches before filename-based song/album discovery
-        combined: dict[Path, TrackLookupResult] = dict(final_matched)
-        for path, res in provisional_matched.items():
-            combined.setdefault(path, res)
-
-        # Filename-based album discovery when folder name didn't yield an album match
-        pending_tracks = [h for h in hints_list if h.source not in combined and h.title]
-        if len(pending_tracks) >= 2:
+        # 2. If album hint was missing or didn't match the full folder, discover candidate ALBUMS
+        #    from filename titles and pick the candidate album whose total track count is closest.
+        if len(best_matched) < total_tracks and total_tracks >= 2:
             discovered = self._discover_itunes_album_from_filenames(
-                pending_tracks, countries, total_folder_tracks=len(hints_list)
+                hints_list, countries, total_folder_tracks=total_tracks
             )
-            for path, res in discovered.items():
-                combined.setdefault(path, res)
+            _consider(discovered)
 
-        # Notify already album-matched tracks immediately before slow single-track fallbacks
+        # 3. Single-file folder (1 track only): fall back to song search if album search missed
+        if not best_matched and total_tracks == 1 and hints_list[0].candidate_titles():
+            song_res = self._lookup_single_itunes_song(hints_list[0], countries)
+            if song_res is not None:
+                best_matched = {hints_list[0].source: song_res}
+
         if on_track_progress is not None:
             for h in hints_list:
-                if h.source in combined:
-                    on_track_progress(h.source, h.source.name)
-
-        # Single-track fallback for any remaining files with filename titles
-        for h in hints_list:
-            if h.source in combined:
-                continue
-            if h.title:
-                song_res = self._lookup_single_itunes_song(h, countries)
-                if song_res is not None:
-                    combined[h.source] = song_res
-            if on_track_progress is not None:
                 on_track_progress(h.source, h.source.name)
 
-        return combined
+        return best_matched
 
     def _discover_itunes_album_from_filenames(
         self,
-        pending_hints: list[TrackHints],
+        folder_hints: list[TrackHints],
         countries: list[str],
         total_folder_tracks: int,
     ) -> dict[Path, TrackLookupResult]:
-        """Discover an iTunes album collectionId from split filename segments when folder album lookup misses."""
-        seed = pending_hints[0]
+        """Discover candidate iTunes albums from filename track titles and rank by closest total track count."""
+        titled = [h for h in folder_hints if h.candidate_titles()]
+        if not titled:
+            return {}
+        seed = titled[0]
         terms = self._build_itunes_song_terms(seed)
         if not terms:
             return {}
+
+        best_matched: dict[Path, TrackLookupResult] = {}
+        best_rank = (0, 0.0, 0, 0.0)
 
         for country in countries:
             lang = _ITUNES_LANG_MAP.get(country, "en_us")
@@ -1585,7 +1710,7 @@ class MetadataLookupClient:
                         "entity": "song",
                         "country": country,
                         "lang": lang,
-                        "limit": "5",
+                        "limit": "15",
                     }
                 )
                 data = self._get_json("itunes", f"{self.ITUNES_BASE}/search?{params}")
@@ -1599,14 +1724,23 @@ class MetadataLookupClient:
             if not songs:
                 continue
 
-            seen_cids: set[str] = set()
-            for song in songs[:3]:
-                if self._best_title_similarity(seed, str(song.get("trackName") or "")) < self.cfg.min_match_score:
+            # Deduplicate candidate collections and rank by track-count proximity FIRST!
+            cand_albums: dict[str, tuple[float, dict[str, Any]]] = {}
+            for song in songs:
+                sim = self._best_title_similarity(seed, str(song.get("trackName") or ""))
+                if sim < self.cfg.min_match_score:
                     continue
                 cid = str(song.get("collectionId") or "")
-                if not cid or cid in seen_cids:
+                if not cid:
                     continue
-                seen_cids.add(cid)
+                tc = int(song.get("trackCount") or 0)
+                prox = track_count_proximity_score(tc, total_folder_tracks)
+                score = prox * 0.65 + sim * 0.35
+                if cid not in cand_albums or score > cand_albums[cid][0]:
+                    cand_albums[cid] = (score, song)
+
+            ranked_cids = sorted(cand_albums.items(), key=lambda kv: kv[1][0], reverse=True)
+            for cid, (_, song) in ranked_cids[:3]:
                 col_tracks = self._fetch_itunes_collection_tracks(cid, country)
                 if not col_tracks:
                     continue
@@ -1619,11 +1753,17 @@ class MetadataLookupClient:
                     "primaryGenreName": song.get("primaryGenreName") or "",
                 }
                 matched = self._match_hints_to_itunes_tracks(
-                    pending_hints, album_obj, col_tracks, country, total_folder_tracks=total_folder_tracks
+                    folder_hints, album_obj, col_tracks, country, total_folder_tracks=total_folder_tracks
                 )
                 if len(matched) >= 2:
-                    return matched
-        return {}
+                    rank = self._album_match_rank(matched, total_folder_tracks)
+                    if rank > best_rank:
+                        best_matched = matched
+                        best_rank = rank
+            if len(best_matched) == total_folder_tracks and best_rank[2] == 1:
+                break
+
+        return best_matched
 
     def _match_hints_to_itunes_tracks(
         self,
@@ -1639,6 +1779,7 @@ class MetadataLookupClient:
         alb_artist_id = str(album_obj.get("artistId") or "") or None
         alb_date = str(album_obj.get("releaseDate") or "").strip()[:10]
         alb_genre = str(album_obj.get("primaryGenreName") or "").strip()
+        album_track_count = len(tracks)
 
         rel_aa, rel_ar_en, rel_jp_st, rel_jp_dt = self._resolve_itunes_artist_names(
             alb_artist_raw, alb_artist_id, country
@@ -1727,9 +1868,10 @@ class MetadataLookupClient:
                 tags=tags,
                 score=round(best_score, 3),
                 release_id=col_id,
-                detail=f"iTunes({country}) collection {col_id} (score={best_score:.2f})",
+                detail=f"iTunes({country}) collection {col_id} ({album_track_count}tr, score={best_score:.2f})",
                 jp_artist_status=jp_st,
                 jp_artist_detail=jp_dt,
+                album_track_count=album_track_count,
             )
 
         return matched
@@ -1823,6 +1965,7 @@ class MetadataLookupClient:
                 detail=f"iTunes({country}) track {best.get('trackId')} (score={sim:.2f})",
                 jp_artist_status=jp_st,
                 jp_artist_detail=jp_dt,
+                album_track_count=tr_tot,
             )
             if not self.cfg.prefer_japanese_script or _result_has_jp_original(res) or _result_has_hangul(res):
                 return res
@@ -1833,92 +1976,111 @@ class MetadataLookupClient:
 
     # --- MusicBrainz provider ---
 
+    def _fetch_mb_release_detail(self, mbid: str) -> dict[str, Any] | None:
+        if not mbid:
+            return None
+        if mbid in self._mb_release_cache:
+            return self._mb_release_cache[mbid]
+        detail_url = (
+            f"{self.MB_BASE}/release/{urllib.parse.quote(mbid)}"
+            "?inc=recordings+artist-credits&fmt=json"
+        )
+        detail = self._get_json("musicbrainz", detail_url)
+        self._mb_release_cache[mbid] = detail
+        return detail
+
     def _lookup_folder_musicbrainz(
         self,
         hints_list: list[TrackHints],
         *,
         on_track_progress: Callable[[Path, str], None] | None = None,
     ) -> dict[Path, TrackLookupResult]:
-        matched: dict[Path, TrackLookupResult] = {}
-
-        # Determine folder-level album/artist/date hints
+        """Match the entire folder against the closest-track-count MusicBrainz release (no piecemeal track splitting)."""
+        total_tracks = len(hints_list)
         album_hint = next((h.album for h in hints_list if h.album), None)
-        artist_hint = next((h.albumartist or h.artist for h in hints_list if (h.albumartist or h.artist)), None)
+        artist_hint = next(
+            (h.albumartist or h.artist for h in hints_list if (h.albumartist or h.artist)), None
+        )
         date_hint = next((h.date for h in hints_list if h.date), None)
 
+        best_matched: dict[Path, TrackLookupResult] = {}
+        best_rank = (0, 0.0, 0, 0.0)
+
+        def _consider(cand_matched: dict[Path, TrackLookupResult]) -> bool:
+            nonlocal best_matched, best_rank
+            if not cand_matched:
+                return False
+            rank = self._album_match_rank(cand_matched, total_tracks)
+            if rank > best_rank:
+                best_matched = cand_matched
+                best_rank = rank
+            alb_cnt = max((r.album_track_count for r in best_matched.values()), default=0)
+            return (
+                len(best_matched) == total_tracks
+                and best_rank[2] == 1
+                and (alb_cnt == 0 or abs(alb_cnt - total_tracks) <= 1)
+            )
+
+        done = False
+
+        # 1. Release-level search prioritizing closest total track count first, then album/title match
         if album_hint:
-            release = self._search_best_mb_release(
+            candidates = self._search_mb_release_candidates(
                 album=album_hint,
                 artist=artist_hint,
                 date_hint=date_hint,
-                expected_track_count=len(hints_list),
+                expected_track_count=total_tracks,
+                max_candidates=3,
             )
-            if release is not None:
-                matched.update(self._match_hints_to_mb_release(hints_list, release))
+            for release in candidates:
+                cand_matched = self._match_hints_to_mb_release(hints_list, release)
+                if _consider(cand_matched):
+                    done = True
+                    break
 
-        reported: set[Path] = set()
+        # 2. Whole-album discovery via filename/track titles when album search missed or was incomplete
+        if not done and (len(best_matched) < total_tracks or best_rank[1] < 0.7):
+            disc_matched = self._discover_mb_release_from_filenames(hints_list, total_tracks)
+            if _consider(disc_matched):
+                done = True
+
+        # 3. Single-recording fallback ONLY for single-track folders (N == 1)
+        if not done and total_tracks == 1 and not best_matched and hints_list[0].title:
+            rec_res = self._lookup_single_mb_recording(hints_list[0])
+            if rec_res is not None:
+                _consider({hints_list[0].source: rec_res})
+
         if on_track_progress is not None:
             for h in hints_list:
-                if h.source in matched:
-                    reported.add(h.source)
-                    on_track_progress(h.source, h.source.name)
-
-        # Fallback: filename-based recording search (and release expansion if a release MBID is found)
-        for h in hints_list:
-            if h.source in matched:
-                if on_track_progress is not None and h.source not in reported:
-                    reported.add(h.source)
-                    on_track_progress(h.source, h.source.name)
-                continue
-            if h.title:
-                rec_res = self._lookup_single_mb_recording(h)
-                if rec_res is not None:
-                    matched[h.source] = rec_res
-                    remaining = [x for x in hints_list if x.source not in matched]
-                    if remaining and rec_res.release_id:
-                        rel_detail = self._mb_release_cache.get(rec_res.release_id)
-                        if rel_detail is None and rec_res.release_id not in self._mb_release_cache:
-                            detail_url = (
-                                f"{self.MB_BASE}/release/{urllib.parse.quote(rec_res.release_id)}"
-                                "?inc=recordings+artist-credits&fmt=json"
-                            )
-                            rel_detail = self._get_json("musicbrainz", detail_url)
-                            self._mb_release_cache[rec_res.release_id] = rel_detail
-                        if rel_detail is not None:
-                            for p, r in self._match_hints_to_mb_release(remaining, rel_detail).items():
-                                matched.setdefault(p, r)
-                                if on_track_progress is not None and p not in reported:
-                                    reported.add(p)
-                                    on_track_progress(p, p.name)
-            if on_track_progress is not None and h.source not in reported:
-                reported.add(h.source)
                 on_track_progress(h.source, h.source.name)
 
-        return matched
+        return best_matched
 
-    def _search_best_mb_release(
+    def _search_mb_release_candidates(
         self,
         album: str,
         artist: str | None,
         date_hint: str | None,
         expected_track_count: int,
-    ) -> dict[str, Any] | None:
+        max_candidates: int = 3,
+    ) -> list[dict[str, Any]]:
+        """Search MusicBrainz releases and return top candidates ranked by track-count proximity FIRST."""
         query_parts = [f'release:"{album}"']
         if artist:
             query_parts.append(f'artist:"{artist}"')
         q = urllib.parse.quote(" AND ".join(query_parts))
-        url = f"{self.MB_BASE}/release/?query={q}&fmt=json&limit=10"
+        url = f"{self.MB_BASE}/release/?query={q}&fmt=json&limit=25"
         data = self._get_json("musicbrainz", url)
         releases = (data or {}).get("releases") or []
 
         # Retry with release-only query if artist+release returned nothing
         if not releases and artist:
             q2 = urllib.parse.quote(f'release:"{album}"')
-            data = self._get_json("musicbrainz", f"{self.MB_BASE}/release/?query={q2}&fmt=json&limit=10")
+            data = self._get_json("musicbrainz", f"{self.MB_BASE}/release/?query={q2}&fmt=json&limit=25")
             releases = (data or {}).get("releases") or []
 
         if not releases:
-            return None
+            return []
 
         hint_has_jp = has_japanese_script(album) or (artist is not None and has_japanese_script(artist))
         any_jp_candidate = any(
@@ -1928,6 +2090,8 @@ class MetadataLookupClient:
             for r in releases
         )
 
+        min_raw = self.cfg.min_match_score * 100.0
+
         def _score_release(rel: dict[str, Any]) -> float:
             base = float(rel.get("score") or 0)
             title = str(rel.get("title") or "")
@@ -1935,47 +2099,179 @@ class MetadataLookupClient:
             script = str((rel.get("text-representation") or {}).get("script") or "")
             ac_names = " ".join(str(ac.get("name") or "") for ac in (rel.get("artist-credit") or []))
 
+            track_count = int(rel.get("track-count") or 0)
+            if track_count <= 0:
+                media = rel.get("media") or []
+                track_count = sum(int(m.get("track-count") or 0) for m in media)
+
+            if expected_track_count > 0:
+                prox = track_count_proximity_score(track_count, expected_track_count)
+                # Weight total track-count proximity FIRST alongside search relevance score
+                score = prox * 65.0 + base * 0.35
+            else:
+                score = base
+
             bonus = 0.0
             if self.cfg.prefer_japanese_script and (hint_has_jp or any_jp_candidate):
                 if script == "Jpan" or has_japanese_script(title) or has_japanese_script(ac_names):
-                    bonus += 25.0
+                    bonus += 20.0
                 if country == "JP":
-                    bonus += 15.0
+                    bonus += 12.0
                 if script == "Latn" and country != "JP" and not has_japanese_script(title):
-                    bonus -= 12.0
+                    bonus -= 10.0
 
             if date_hint and str(rel.get("date") or "").startswith(date_hint[:4]):
-                bonus += 10.0
+                bonus += 8.0
 
-            track_count = int(rel.get("track-count") or 0)
-            if expected_track_count > 0 and track_count == expected_track_count:
-                bonus += 12.0
-
-            # Artist similarity check if artist_hint provided
             if artist and ac_names:
                 sim = _similarity(artist, ac_names)
                 bonus += sim * 10.0
 
-            return base + bonus
+            return score + bonus
 
-        best = max(releases, key=_score_release)
-        if float(best.get("score") or 0) < self.cfg.min_match_score * 100.0:
-            return None
+        eligible = [r for r in releases if float(r.get("score") or 0) >= min_raw and r.get("id")]
+        if not eligible:
+            return []
 
-        mbid = str(best.get("id") or "")
-        if not mbid:
-            return None
+        ranked = sorted(eligible, key=_score_release, reverse=True)
+        details: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
+        for rel in ranked:
+            mbid = str(rel.get("id") or "")
+            if not mbid or mbid in seen_ids:
+                continue
+            seen_ids.add(mbid)
+            detail = self._fetch_mb_release_detail(mbid)
+            if detail is not None:
+                details.append(detail)
+                if len(details) >= max_candidates:
+                    break
+        return details
 
-        if mbid in self._mb_release_cache:
-            return self._mb_release_cache[mbid]
-
-        detail_url = (
-            f"{self.MB_BASE}/release/{urllib.parse.quote(mbid)}"
-            "?inc=recordings+artist-credits&fmt=json"
+    def _search_best_mb_release(
+        self,
+        album: str,
+        artist: str | None,
+        date_hint: str | None,
+        expected_track_count: int,
+    ) -> dict[str, Any] | None:
+        cands = self._search_mb_release_candidates(
+            album=album,
+            artist=artist,
+            date_hint=date_hint,
+            expected_track_count=expected_track_count,
+            max_candidates=1,
         )
-        detail = self._get_json("musicbrainz", detail_url)
-        self._mb_release_cache[mbid] = detail
-        return detail
+        return cands[0] if cands else None
+
+    def _discover_mb_release_from_filenames(
+        self,
+        hints_list: list[TrackHints],
+        total_folder_tracks: int,
+    ) -> dict[Path, TrackLookupResult]:
+        """Discover candidate MusicBrainz releases from filename/track titles, ranking by closest track count FIRST."""
+        seed = next((h for h in hints_list if h.candidate_titles()), None)
+        if seed is None:
+            return {}
+
+        title_cands = seed.candidate_titles()
+        artist_q = seed.artist or seed.albumartist
+        album_q = seed.album
+        candidate_queries: list[list[str]] = []
+        seen_q: set[str] = set()
+
+        def _add_q(parts: list[str]) -> None:
+            joined = " AND ".join(parts)
+            if joined not in seen_q:
+                seen_q.add(joined)
+                candidate_queries.append(parts)
+
+        primary_title = title_cands[0]
+        if artist_q and album_q:
+            _add_q([f'recording:"{primary_title}"', f'artist:"{artist_q}"', f'release:"{album_q}"'])
+        if artist_q:
+            _add_q([f'recording:"{primary_title}"', f'artist:"{artist_q}"'])
+        if album_q and not artist_q:
+            _add_q([f'recording:"{primary_title}"', f'release:"{album_q}"'])
+        _add_q([f'recording:"{primary_title}"'])
+
+        if not seed.from_clean_tags and len(seed.filename_segments) >= 2:
+            segs = seed.filename_segments
+            for i, title_seg in enumerate(segs):
+                others = [segs[j] for j in range(len(segs)) if j != i]
+                if others:
+                    _add_q([f'recording:"{title_seg}"', f'artist:"{others[0]}"'])
+                _add_q([f'recording:"{title_seg}"'])
+
+        recs: list[dict[str, Any]] = []
+        for q_parts in candidate_queries:
+            q = urllib.parse.quote(" AND ".join(q_parts))
+            data = self._get_json("musicbrainz", f"{self.MB_BASE}/recording/?query={q}&fmt=json&limit=15")
+            recs = (data or {}).get("recordings") or []
+            if recs:
+                break
+        if not recs:
+            return {}
+
+        # Gather unique candidate releases across recordings and rank by track-count proximity FIRST
+        cand_releases: dict[str, tuple[float, str]] = {}
+        for rec in recs:
+            raw_score = float(rec.get("score") or 0) / 100.0
+            if raw_score < self.cfg.min_match_score:
+                continue
+            rec_title = str(rec.get("title") or "")
+            t_sim = self._best_title_similarity(seed, rec_title)
+            for rel in rec.get("releases") or []:
+                rel_id = str(rel.get("id") or "")
+                if not rel_id:
+                    continue
+                rel_tc = int(rel.get("track-count") or 0)
+                if rel_tc <= 0:
+                    rel_tc = sum(int(m.get("track-count") or 0) for m in (rel.get("media") or []))
+                prox = track_count_proximity_score(rel_tc, total_folder_tracks)
+                rel_title = str(rel.get("title") or "")
+                rel_country = str(rel.get("country") or "").upper()
+                sc = prox * 60.0 + max(raw_score, t_sim) * 30.0
+                if album_q and _similarity(album_q, rel_title) >= 0.6:
+                    sc += 12.0
+                if self.cfg.prefer_japanese_script:
+                    if has_japanese_script(rel_title):
+                        sc += 18.0
+                    if rel_country == "JP":
+                        sc += 10.0
+                prev = cand_releases.get(rel_id)
+                if prev is None or sc > prev[0]:
+                    cand_releases[rel_id] = (sc, rel_id)
+
+        if not cand_releases:
+            return {}
+
+        top_rel_ids = [
+            rid for _, rid in sorted(cand_releases.values(), key=lambda x: x[0], reverse=True)[:3]
+        ]
+
+        best_matched: dict[Path, TrackLookupResult] = {}
+        best_rank = (0, 0.0, 0, 0.0)
+        for rel_id in top_rel_ids:
+            detail = self._fetch_mb_release_detail(rel_id)
+            if detail is None:
+                continue
+            cand_matched = self._match_hints_to_mb_release(hints_list, detail)
+            if not cand_matched:
+                continue
+            rank = self._album_match_rank(cand_matched, total_folder_tracks)
+            if rank > best_rank:
+                best_matched = cand_matched
+                best_rank = rank
+            alb_cnt = max((r.album_track_count for r in best_matched.values()), default=0)
+            if (
+                len(best_matched) == total_folder_tracks
+                and best_rank[2] == 1
+                and (alb_cnt == 0 or abs(alb_cnt - total_folder_tracks) <= 1)
+            ):
+                break
+
+        return best_matched
 
     def _format_mb_artist_credit(
         self,
@@ -2050,6 +2346,7 @@ class MetadataLookupClient:
                 tr_pos = int(tr.get("position") or 0)
                 flat_tracks.append((disc_pos, tr_pos, track_total, tr))
 
+        album_tc = len(flat_tracks)
         matched: dict[Path, TrackLookupResult] = {}
         used_indices: set[int] = set()
 
@@ -2073,7 +2370,7 @@ class MetadataLookupClient:
                     score = 0.7 + 0.3 * title_sim
                 elif pos_match and not hint.title:
                     score = 0.78
-                elif pos_match and len(hints_list) == len(flat_tracks):
+                elif pos_match and len(hints_list) == album_tc:
                     # Same track count & exact disc/track position (e.g. English filename vs JP title!)
                     score = 0.75 + 0.25 * title_sim
                 elif title_sim >= self.cfg.min_match_score:
@@ -2131,6 +2428,7 @@ class MetadataLookupClient:
                 detail=f"MusicBrainz release {release_id} (score={best_score:.2f})",
                 jp_artist_status=jp_st,
                 jp_artist_detail=jp_dt,
+                album_track_count=album_tc,
             )
 
         return matched
@@ -2189,15 +2487,18 @@ class MetadataLookupClient:
         releases = best.get("releases") or []
         chosen_rel: dict[str, Any] | None = None
         if releases:
-            def _rel_rank(r: dict[str, Any]) -> int:
-                s = 0
+            def _rel_rank(r: dict[str, Any]) -> float:
+                rel_tc = int(r.get("track-count") or 0)
+                if rel_tc <= 0:
+                    rel_tc = sum(int(m.get("track-count") or 0) for m in (r.get("media") or []))
+                s = track_count_proximity_score(rel_tc, 1) * 20.0
                 if self.cfg.prefer_japanese_script:
                     if str(r.get("country") or "").upper() == "JP":
-                        s += 20
+                        s += 20.0
                     if has_japanese_script(str(r.get("title") or "")):
-                        s += 25
+                        s += 25.0
                 if hint.album and _similarity(hint.album, str(r.get("title") or "")) > 0.7:
-                    s += 30
+                    s += 30.0
                 return s
             chosen_rel = max(releases, key=_rel_rank)
 
@@ -2208,6 +2509,7 @@ class MetadataLookupClient:
             tags["ALBUMARTIST"] = [aa]
         if ar_en:
             tags["ARTIST"] = [ar_en]
+        rel_tc = 0
         if chosen_rel:
             if chosen_rel.get("title"):
                 tags["ALBUM"] = [str(chosen_rel["title"]).strip()]
@@ -2216,6 +2518,9 @@ class MetadataLookupClient:
             if chosen_rel.get("id"):
                 tags["MUSICBRAINZ_ALBUMID"] = [str(chosen_rel["id"])]
             media = chosen_rel.get("media") or []
+            rel_tc = int(chosen_rel.get("track-count") or 0)
+            if rel_tc <= 0 and media:
+                rel_tc = sum(int(m.get("track-count") or 0) for m in media)
             if media:
                 m0 = media[0]
                 if m0.get("position"):
@@ -2245,6 +2550,7 @@ class MetadataLookupClient:
             detail=f"MusicBrainz recording {best.get('id')} (score={raw_score:.2f})",
             jp_artist_status=jp_st,
             jp_artist_detail=jp_dt,
+            album_track_count=rel_tc,
         )
 
     # --- Discogs provider ---
@@ -2255,80 +2561,12 @@ class MetadataLookupClient:
             return {"Authorization": f"Discogs token={token}"}
         return {}
 
-    def _lookup_folder_discogs(
+    def _match_hints_to_discogs_release(
         self,
         hints_list: list[TrackHints],
+        rel_id: str,
+        detail: dict[str, Any],
     ) -> dict[Path, TrackLookupResult]:
-        album_hint = next((h.album for h in hints_list if h.album), None)
-        artist_hint = next((h.albumartist or h.artist for h in hints_list if (h.albumartist or h.artist)), None)
-        title_hint = next((h.title for h in hints_list if h.title), None)
-        seed_hint = next((h for h in hints_list if h.filename_segments), None)
-
-        search_attempts: list[dict[str, str]] = []
-        seen_attempts: set[tuple[tuple[str, str], ...]] = set()
-
-        def _add_attempt(params: dict[str, str]) -> None:
-            key = tuple(sorted(params.items()))
-            if key not in seen_attempts:
-                seen_attempts.add(key)
-                search_attempts.append(params)
-
-        if album_hint:
-            if artist_hint:
-                _add_attempt(
-                    {"type": "release", "release_title": album_hint, "artist": artist_hint, "per_page": "10"}
-                )
-            _add_attempt({"type": "release", "release_title": album_hint, "per_page": "10"})
-        if title_hint:
-            if artist_hint:
-                _add_attempt(
-                    {"type": "release", "track": title_hint, "artist": artist_hint, "per_page": "10"}
-                )
-            _add_attempt({"type": "release", "track": title_hint, "per_page": "10"})
-
-        # Multi-hypothesis split filename attempts (handles reversed or mixed artist/album/title)
-        if seed_hint and not seed_hint.from_clean_tags and len(seed_hint.filename_segments) >= 2:
-            segs = seed_hint.filename_segments
-            _add_attempt({"type": "release", "q": " ".join(segs), "per_page": "10"})
-            for seg in segs:
-                _add_attempt({"type": "release", "track": seg, "per_page": "10"})
-
-        results: list[dict[str, Any]] = []
-        for params in search_attempts:
-            url = f"{self.DISCOGS_BASE}/database/search?{urllib.parse.urlencode(params)}"
-            data = self._get_json("discogs", url, extra_headers=self._discogs_headers())
-            results = (data or {}).get("results") or []
-            if results:
-                break
-        if not results:
-            return {}
-
-        target_query = f"{artist_hint or ''} {album_hint or title_hint or ''}".strip()
-
-        def _score_discogs(item: dict[str, Any]) -> float:
-            title = str(item.get("title") or "")
-            country = str(item.get("country") or "").lower()
-            s = _similarity(target_query, title) * 100.0
-            if self.cfg.prefer_japanese_script:
-                if country == "japan":
-                    s += 20.0
-                if has_japanese_script(title):
-                    s += 25.0
-            return s
-
-        best = max(results, key=_score_discogs)
-        rel_id = best.get("id")
-        if not rel_id:
-            return {}
-
-        detail = self._get_json(
-            "discogs",
-            f"{self.DISCOGS_BASE}/releases/{rel_id}",
-            extra_headers=self._discogs_headers(),
-        )
-        if not detail:
-            return {}
-
         rel_title = str(detail.get("title") or "").strip()
         rel_date = str(detail.get("released") or detail.get("year") or "").strip()
         artists_raw = detail.get("artists") or []
@@ -2337,17 +2575,6 @@ class MetadataLookupClient:
             for a in artists_raw
             if a.get("name")
         ).strip()
-
-        # Apply Japanese artist normalization via MusicBrainz if enabled
-        albumartist = raw_artist_name
-        track_artist = raw_artist_name
-        jp_status = "not_applicable"
-        jp_detail = ""
-        if self.cfg.normalize_japanese_artist and raw_artist_name:
-            base_tags = {"ALBUMARTIST": [raw_artist_name], "ARTIST": [raw_artist_name]}
-            upd, jp_status, jp_detail = self.apply_japanese_artist_rule(base_tags)
-            albumartist = extract_first(upd, "ALBUMARTIST") or raw_artist_name
-            track_artist = extract_first(upd, "ARTIST") or raw_artist_name
 
         tracklist = [t for t in (detail.get("tracklist") or []) if t.get("type_", "track") == "track"]
         parsed_tracks: list[tuple[int, int, str]] = []
@@ -2367,12 +2594,14 @@ class MetadataLookupClient:
         if not parsed_tracks:
             return {}
 
+        album_tc = len(parsed_tracks)
         disc_total = max(d for d, _, _ in parsed_tracks)
         tracks_per_disc: dict[int, int] = {}
         for d, _, _ in parsed_tracks:
             tracks_per_disc[d] = tracks_per_disc.get(d, 0) + 1
 
-        matched: dict[Path, TrackLookupResult] = {}
+        # Match tracks before resolving artist normalization to avoid unnecessary MB calls on zero-match candidates
+        prelim: list[tuple[TrackHints, int, float]] = []
         used: set[int] = set()
         for hint in hints_list:
             best_idx: int | None = None
@@ -2386,7 +2615,7 @@ class MetadataLookupClient:
                     and hint.track_num == t_num
                     and (hint.disc_num is None or hint.disc_num == d_num)
                 )
-                if pos_match and (sim >= 0.45 or len(hints_list) == len(parsed_tracks) or not hint.title):
+                if pos_match and (sim >= 0.45 or len(hints_list) == album_tc or not hint.title):
                     score = max(0.75, 0.7 + 0.3 * sim)
                 elif sim >= self.cfg.min_match_score:
                     score = sim
@@ -2399,6 +2628,24 @@ class MetadataLookupClient:
             if best_idx is None or best_score < self.cfg.min_match_score:
                 continue
             used.add(best_idx)
+            prelim.append((hint, best_idx, best_score))
+
+        if not prelim:
+            return {}
+
+        # Apply Japanese artist normalization via MusicBrainz if enabled
+        albumartist = raw_artist_name
+        track_artist = raw_artist_name
+        jp_status = "not_applicable"
+        jp_detail = ""
+        if self.cfg.normalize_japanese_artist and raw_artist_name:
+            base_tags = {"ALBUMARTIST": [raw_artist_name], "ARTIST": [raw_artist_name]}
+            upd, jp_status, jp_detail = self.apply_japanese_artist_rule(base_tags)
+            albumartist = extract_first(upd, "ALBUMARTIST") or raw_artist_name
+            track_artist = extract_first(upd, "ARTIST") or raw_artist_name
+
+        matched: dict[Path, TrackLookupResult] = {}
+        for hint, best_idx, best_score in prelim:
             d_num, t_num, t_title = parsed_tracks[best_idx]
             tags: dict[str, list[str]] = {
                 "TITLE": [t_title],
@@ -2421,6 +2668,118 @@ class MetadataLookupClient:
                 detail=f"Discogs release {rel_id} (score={best_score:.2f})",
                 jp_artist_status=jp_status,
                 jp_artist_detail=jp_detail,
+                album_track_count=album_tc,
             )
 
         return matched
+
+    def _lookup_folder_discogs(
+        self,
+        hints_list: list[TrackHints],
+    ) -> dict[Path, TrackLookupResult]:
+        """Match the entire folder against the closest-track-count Discogs release (comparing top candidates)."""
+        total_tracks = len(hints_list)
+        album_hint = next((h.album for h in hints_list if h.album), None)
+        artist_hint = next((h.albumartist or h.artist for h in hints_list if (h.albumartist or h.artist)), None)
+        title_hint = next((h.title for h in hints_list if h.title), None)
+        seed_hint = next((h for h in hints_list if h.filename_segments), None)
+
+        search_attempts: list[dict[str, str]] = []
+        seen_attempts: set[tuple[tuple[str, str], ...]] = set()
+
+        def _add_attempt(params: dict[str, str]) -> None:
+            key = tuple(sorted(params.items()))
+            if key not in seen_attempts:
+                seen_attempts.add(key)
+                search_attempts.append(params)
+
+        if album_hint:
+            if artist_hint:
+                _add_attempt(
+                    {"type": "release", "release_title": album_hint, "artist": artist_hint, "per_page": "15"}
+                )
+            _add_attempt({"type": "release", "release_title": album_hint, "per_page": "15"})
+        if title_hint:
+            if artist_hint:
+                _add_attempt(
+                    {"type": "release", "track": title_hint, "artist": artist_hint, "per_page": "15"}
+                )
+            _add_attempt({"type": "release", "track": title_hint, "per_page": "15"})
+
+        # Multi-hypothesis split filename attempts (handles reversed or mixed artist/album/title)
+        if seed_hint and not seed_hint.from_clean_tags and len(seed_hint.filename_segments) >= 2:
+            segs = seed_hint.filename_segments
+            _add_attempt({"type": "release", "q": " ".join(segs), "per_page": "15"})
+            for seg in segs:
+                _add_attempt({"type": "release", "track": seg, "per_page": "15"})
+
+        results: list[dict[str, Any]] = []
+        for params in search_attempts:
+            url = f"{self.DISCOGS_BASE}/database/search?{urllib.parse.urlencode(params)}"
+            data = self._get_json("discogs", url, extra_headers=self._discogs_headers())
+            results = (data or {}).get("results") or []
+            if results:
+                break
+        if not results:
+            return {}
+
+        target_query = f"{artist_hint or ''} {album_hint or title_hint or ''}".strip()
+
+        def _score_discogs(item: dict[str, Any]) -> float:
+            title = str(item.get("title") or "")
+            country = str(item.get("country") or "").lower()
+            formats = [str(f).lower() for f in (item.get("format") or [])]
+            s = _similarity(target_query, title) * 100.0
+            if total_tracks >= 4:
+                if "album" in formats:
+                    s += 8.0
+                elif "single" in formats:
+                    s -= 10.0
+            elif total_tracks <= 2 and "single" in formats:
+                s += 6.0
+            if self.cfg.prefer_japanese_script:
+                if country == "japan":
+                    s += 20.0
+                if has_japanese_script(title):
+                    s += 25.0
+            return s
+
+        ranked = sorted(results, key=_score_discogs, reverse=True)
+        best_matched: dict[Path, TrackLookupResult] = {}
+        best_rank = (0, 0.0, 0, 0.0)
+        seen_ids: set[str] = set()
+        fetched = 0
+
+        for item in ranked:
+            rel_id = item.get("id")
+            if not rel_id:
+                continue
+            rel_key = str(rel_id)
+            if rel_key in seen_ids:
+                continue
+            seen_ids.add(rel_key)
+
+            detail = self._get_json(
+                "discogs",
+                f"{self.DISCOGS_BASE}/releases/{rel_id}",
+                extra_headers=self._discogs_headers(),
+            )
+            fetched += 1
+            if detail:
+                cand_matched = self._match_hints_to_discogs_release(hints_list, rel_key, detail)
+                if cand_matched:
+                    rank = self._album_match_rank(cand_matched, total_tracks)
+                    if rank > best_rank:
+                        best_matched = cand_matched
+                        best_rank = rank
+                    alb_cnt = max((r.album_track_count for r in best_matched.values()), default=0)
+                    if (
+                        len(best_matched) == total_tracks
+                        and best_rank[2] == 1
+                        and (alb_cnt == 0 or abs(alb_cnt - total_tracks) <= 1)
+                    ):
+                        break
+            if fetched >= 3:
+                break
+
+        return best_matched

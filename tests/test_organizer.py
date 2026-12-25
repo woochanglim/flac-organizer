@@ -2744,4 +2744,381 @@ def test_step2_granular_substep_progress_reporting(tmp_path: Path) -> None:
     assert "[Step 2-4/5] MusicBrainz 조회: 100.0% (0/0 - 이전 단계에서 완료)" in kr_out
 
 
+def test_track_count_proximity_score_ordering() -> None:
+    from flac_organizer.lookup import track_count_proximity_score
+
+    # For a 10-track folder: exact 10 > deluxe 11 > deluxe 12 > undersized 8 > bloated 25 > 1-track single
+    exact = track_count_proximity_score(10, 10)
+    deluxe_1 = track_count_proximity_score(11, 10)
+    deluxe_2 = track_count_proximity_score(12, 10)
+    under_8 = track_count_proximity_score(8, 10)
+    bloated_25 = track_count_proximity_score(25, 10)
+    single_1 = track_count_proximity_score(1, 10)
+
+    assert exact == 1.0
+    assert exact > deluxe_1 > deluxe_2 > bloated_25 > single_1
+    assert exact > under_8 > single_1
+    assert single_1 <= 0.05
+
+
+def test_whole_album_track_count_first_matching_across_all_providers(tmp_path: Path) -> None:
+    # 1) iTunes: 3-track folder must pick 3-track Full Album over 1-track Single and 15-track Best Of
+    in_it = tmp_path / "in_it"
+    out_it = tmp_path / "out_it"
+    for n, title in [(1, "라일락"), (2, "Flu"), (3, "Coin")]:
+        _make_real_flac(in_it / "아이유 - LILAC" / f"{n:02d}. {title}.flac", {})
+
+    def fake_itunes(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        if "itunes.apple.com/search" in url and "entity=album" in url:
+            return {
+                "resultCount": 3,
+                "results": [
+                    # Appears first: 1-track single
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 1001,
+                        "artistName": "아이유",
+                        "collectionName": "LILAC - Single",
+                        "trackCount": 1,
+                        "releaseDate": "2021-03-25T07:00:00Z",
+                    },
+                    # Appears second: 15-track compilation
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 1002,
+                        "artistName": "아이유",
+                        "collectionName": "LILAC",
+                        "trackCount": 15,
+                        "releaseDate": "2021-03-25T07:00:00Z",
+                    },
+                    # Appears third: exact 3-track edition
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 1003,
+                        "artistName": "아이유",
+                        "collectionName": "LILAC",
+                        "trackCount": 3,
+                        "releaseDate": "2021-03-25T07:00:00Z",
+                    },
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=1003" in url:
+            return {
+                "resultCount": 4,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 1003},
+                    {"wrapperType": "track", "kind": "song", "trackName": "라일락", "artistName": "아이유", "trackNumber": 1, "trackCount": 3, "discNumber": 1, "discCount": 1},
+                    {"wrapperType": "track", "kind": "song", "trackName": "Flu", "artistName": "아이유", "trackNumber": 2, "trackCount": 3, "discNumber": 1, "discCount": 1},
+                    {"wrapperType": "track", "kind": "song", "trackName": "Coin", "artistName": "아이유", "trackNumber": 3, "trackCount": 3, "discNumber": 1, "discCount": 1},
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=1001" in url:
+            return {
+                "resultCount": 2,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 1001},
+                    {"wrapperType": "track", "kind": "song", "trackName": "라일락", "artistName": "아이유", "trackNumber": 1, "trackCount": 1, "discNumber": 1, "discCount": 1},
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=1002" in url:
+            return {
+                "resultCount": 16,
+                "results": [{"wrapperType": "collection", "collectionId": 1002}]
+                + [
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": tname,
+                        "artistName": "아이유",
+                        "trackNumber": idx,
+                        "trackCount": 15,
+                        "discNumber": 1,
+                        "discCount": 1,
+                    }
+                    for idx, tname in enumerate(
+                        ["라일락", "Flu", "Coin"] + [f"Bonus {i}" for i in range(4, 16)], start=1
+                    )
+                ],
+            }
+        return {}
+
+    cfg_it = OrganizerConfig(mode="copy")
+    cfg_it.lookup.providers = ["itunes"]
+    rep_it = organize_library(
+        in_it, out_it, cfg_it, lookup_client=MetadataLookupClient(cfg_it.lookup, http_get_json=fake_itunes)
+    )
+    assert not rep_it.errors
+    f1 = FLAC(out_it / "아이유" / "[2021.03.25] LILAC [16Bit-44.1kHz]" / "01. 라일락.flac")
+    f3 = FLAC(out_it / "아이유" / "[2021.03.25] LILAC [16Bit-44.1kHz]" / "03. Coin.flac")
+    assert f1["TRACKTOTAL"] == ["03"]
+    assert f3["TRACKTOTAL"] == ["03"]
+
+    # 2) Discogs: inspects top candidate release tracklists and picks exact 3-track Album over 1-track Single & 10-track Comp
+    in_dc = tmp_path / "in_dc"
+    out_dc = tmp_path / "out_dc"
+    for n, title in [(1, "Alpha"), (2, "Beta"), (3, "Gamma")]:
+        _make_real_flac(in_dc / "Test Band - Trilogy" / f"{n:02d}. {title}.flac", {})
+
+    def fake_discogs(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        if "api.discogs.com/database/search" in url:
+            return {
+                "results": [
+                    {"id": 501, "title": "Test Band - Trilogy", "country": "US", "format": ["CD", "Single"]},
+                    {"id": 502, "title": "Test Band - Trilogy", "country": "US", "format": ["CD", "Compilation"]},
+                    {"id": 503, "title": "Test Band - Trilogy", "country": "US", "format": ["CD", "Album"]},
+                ]
+            }
+        if "api.discogs.com/releases/501" in url:
+            return {
+                "id": 501,
+                "title": "Trilogy (Single)",
+                "released": "2022-05-01",
+                "artists": [{"name": "Test Band"}],
+                "tracklist": [{"position": "1", "title": "Alpha", "type_": "track"}],
+            }
+        if "api.discogs.com/releases/502" in url:
+            return {
+                "id": 502,
+                "title": "Trilogy (Best Of)",
+                "released": "2022-05-01",
+                "artists": [{"name": "Test Band"}],
+                "tracklist": [
+                    {"position": str(i), "title": t, "type_": "track"}
+                    for i, t in enumerate(["Alpha", "Beta", "Gamma"] + [f"Extra {k}" for k in range(4, 11)], 1)
+                ],
+            }
+        if "api.discogs.com/releases/503" in url:
+            return {
+                "id": 503,
+                "title": "Trilogy",
+                "released": "2022-05-01",
+                "artists": [{"name": "Test Band"}],
+                "tracklist": [
+                    {"position": "1", "title": "Alpha", "type_": "track"},
+                    {"position": "2", "title": "Beta", "type_": "track"},
+                    {"position": "3", "title": "Gamma", "type_": "track"},
+                ],
+            }
+        return {}
+
+    cfg_dc = OrganizerConfig(mode="copy")
+    cfg_dc.lookup.providers = ["discogs"]
+    cfg_dc.lookup.normalize_japanese_artist = False
+    rep_dc = organize_library(
+        in_dc, out_dc, cfg_dc, lookup_client=MetadataLookupClient(cfg_dc.lookup, http_get_json=fake_discogs)
+    )
+    assert not rep_dc.errors
+    d3 = FLAC(out_dc / "Test Band" / "[2022.05.01] Trilogy [16Bit-44.1kHz]" / "03. Gamma.flac")
+    assert d3["TRACKTOTAL"] == ["03"]
+    assert d3["ALBUM"] == ["Trilogy"]
+
+    # 3) MusicBrainz: 3-track folder picks 3-track Full Album (score=95) over 1-track Single (score=100)
+    in_mb = tmp_path / "in_mb"
+    out_mb = tmp_path / "out_mb"
+    for n, title in [(1, "カムパネルラ"), (2, "Flamingo"), (3, "感電")]:
+        _make_real_flac(in_mb / "STRAY SHEEP" / f"{n:02d}. {title}.flac", {})
+
+    def fake_mb(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        if "/ws/2/release/?" in url:
+            return {
+                "releases": [
+                    {
+                        "id": "mb-single-1",
+                        "score": 100,
+                        "title": "STRAY SHEEP",
+                        "country": "JP",
+                        "date": "2020-08-05",
+                        "track-count": 1,
+                        "text-representation": {"script": "Jpan"},
+                        "artist-credit": [{"name": "米津玄師", "artist": {"id": "art-y", "name": "米津玄師"}}],
+                    },
+                    {
+                        "id": "mb-full-3",
+                        "score": 95,
+                        "title": "STRAY SHEEP",
+                        "country": "JP",
+                        "date": "2020-08-05",
+                        "track-count": 3,
+                        "text-representation": {"script": "Jpan"},
+                        "artist-credit": [{"name": "米津玄師", "artist": {"id": "art-y", "name": "米津玄師"}}],
+                    },
+                ]
+            }
+        if "/ws/2/release/mb-single-1" in url:
+            return {
+                "id": "mb-single-1",
+                "title": "STRAY SHEEP (Single)",
+                "date": "2020-08-05",
+                "artist-credit": [{"name": "米津玄師", "artist": {"id": "art-y", "name": "米津玄師"}}],
+                "media": [{"position": 1, "track-count": 1, "tracks": [{"position": 1, "title": "カムパネルラ", "recording": {"id": "r1", "title": "カムパネルラ"}}]}],
+            }
+        if "/ws/2/release/mb-full-3" in url:
+            return {
+                "id": "mb-full-3",
+                "title": "STRAY SHEEP",
+                "date": "2020-08-05",
+                "artist-credit": [{"name": "米津玄師", "artist": {"id": "art-y", "name": "米津玄師"}}],
+                "media": [
+                    {
+                        "position": 1,
+                        "track-count": 3,
+                        "tracks": [
+                            {"position": 1, "title": "カムパネルラ", "recording": {"id": "r1", "title": "カムパネルラ"}},
+                            {"position": 2, "title": "Flamingo", "recording": {"id": "r2", "title": "Flamingo"}},
+                            {"position": 3, "title": "感電", "recording": {"id": "r3", "title": "感電"}},
+                        ],
+                    }
+                ],
+            }
+        if "/ws/2/artist/art-y" in url:
+            return {
+                "id": "art-y",
+                "name": "米津玄師",
+                "country": "JP",
+                "aliases": [{"name": "Kenshi Yonezu", "locale": "en", "primary": True}],
+            }
+        return {}
+
+    cfg_mb = OrganizerConfig(mode="copy")
+    cfg_mb.lookup.providers = ["musicbrainz"]
+    rep_mb = organize_library(
+        in_mb, out_mb, cfg_mb, lookup_client=MetadataLookupClient(cfg_mb.lookup, http_get_json=fake_mb)
+    )
+    assert not rep_mb.errors
+    m3 = FLAC(out_mb / "米津玄師" / "[2020.08.05] STRAY SHEEP [16Bit-44.1kHz]" / "03. 感電.flac")
+    assert m3["TRACKTOTAL"] == ["03"]
+    assert m3["MUSICBRAINZ_ALBUMID"] == ["mb-full-3"]
+
+
+def test_whole_folder_no_piecemeal_splitting_across_providers(tmp_path: Path) -> None:
+    """When iTunes only matches 1/3 tracks (a 1-track single), ALL 3 tracks (not just 2 leftovers)
+    must be passed to Discogs and MusicBrainz, and MusicBrainz's cohesive 3-track album wins for the whole folder.
+    """
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+    for n, title in [(1, "カムパネルラ"), (2, "Flamingo"), (3, "感電")]:
+        _make_real_flac(inbox / "米津玄師 - STRAY SHEEP" / f"{n:02d}. {title}.flac", {})
+
+    def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        # iTunes only has a 1-track single (matches only track 1 of 3)
+        if "itunes.apple.com/search" in url and "entity=album" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 7771,
+                        "artistName": "米津玄師",
+                        "collectionName": "STRAY SHEEP - Single",
+                        "trackCount": 1,
+                        "releaseDate": "2020-08-05T07:00:00Z",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=7771" in url:
+            return {
+                "resultCount": 2,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 7771},
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "カムパネルラ",
+                        "artistName": "米津玄師",
+                        "trackNumber": 1,
+                        "trackCount": 1,
+                        "discNumber": 1,
+                        "discCount": 1,
+                    },
+                ],
+            }
+        # Discogs returns no results
+        if "api.discogs.com" in url:
+            return {"results": []}
+        # MusicBrainz has the cohesive 3-track album
+        if "musicbrainz.org/ws/2/release/?" in url:
+            return {
+                "releases": [
+                    {
+                        "id": "mb-cohesive-3",
+                        "score": 98,
+                        "title": "STRAY SHEEP",
+                        "country": "JP",
+                        "date": "2020-08-05",
+                        "track-count": 3,
+                        "text-representation": {"script": "Jpan"},
+                        "artist-credit": [{"name": "米津玄師", "artist": {"id": "art-y", "name": "米津玄師"}}],
+                    }
+                ]
+            }
+        if "musicbrainz.org/ws/2/release/mb-cohesive-3" in url:
+            return {
+                "id": "mb-cohesive-3",
+                "title": "STRAY SHEEP",
+                "date": "2020-08-05",
+                "artist-credit": [{"name": "米津玄師", "artist": {"id": "art-y", "name": "米津玄師"}}],
+                "media": [
+                    {
+                        "position": 1,
+                        "track-count": 3,
+                        "tracks": [
+                            {"position": 1, "title": "カムパネルラ", "recording": {"id": "r1", "title": "カムパネルラ"}},
+                            {"position": 2, "title": "Flamingo", "recording": {"id": "r2", "title": "Flamingo"}},
+                            {"position": 3, "title": "感電", "recording": {"id": "r3", "title": "感電"}},
+                        ],
+                    }
+                ],
+            }
+        if "musicbrainz.org/ws/2/artist" in url:
+            return {
+                "id": "art-y",
+                "name": "米津玄師",
+                "country": "JP",
+                "aliases": [{"name": "Kenshi Yonezu", "locale": "en", "primary": True}],
+                "artists": [
+                    {
+                        "id": "art-y",
+                        "score": 100,
+                        "name": "米津玄師",
+                        "country": "JP",
+                        "aliases": [{"name": "Kenshi Yonezu", "locale": "en", "primary": True}],
+                    }
+                ],
+            }
+        return {}
+
+    import io
+    from flac_organizer.progress import ProgressReporter
+
+    cfg = OrganizerConfig(mode="copy")
+    buf = io.StringIO()
+    prog = ProgressReporter(stream=buf, enabled=True, inline=True)
+    report = organize_library(
+        inbox,
+        library,
+        cfg,
+        lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_http),
+        progress=prog,
+    )
+    assert not report.errors
+
+    # ALL 3 tracks (including track 1!) must adopt MusicBrainz's cohesive 3-track album — NO split between iTunes and MB!
+    assert len(report.tracks) == 3
+    assert all(rec.tag_source == "musicbrainz" for rec in report.tracks)
+    assert report.summary_counts()["tag_source_musicbrainz"] == 3
+    assert report.summary_counts()["tag_source_itunes"] == 0
+    for fn in ("01. カムパネルラ.flac", "02. Flamingo.flac", "03. 感電.flac"):
+        p = library / "米津玄師" / "[2020.08.05] STRAY SHEEP [16Bit-44.1kHz]" / fn
+        assert p.is_file()
+        a = FLAC(p)
+        assert a["TRACKTOTAL"] == ["03"]
+        assert a["MUSICBRAINZ_ALBUMID"] == ["mb-cohesive-3"]
+
+    # Step 2 progress must show ALL 3 tracks (3/3) sent to Discogs and MusicBrainz, NOT (2/2) leftovers!
+    out = buf.getvalue()
+    assert "[Step 2-3/5] Discogs 조회: [####################] 100.0% (3/3," in out
+    assert "[Step 2-4/5] MusicBrainz 조회: [####################] 100.0% (3/3," in out
+
+
+
 

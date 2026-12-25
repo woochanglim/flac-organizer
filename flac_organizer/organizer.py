@@ -21,6 +21,7 @@ from .audio import (
 )
 from .config import OrganizerConfig
 from .lookup import (
+    FolderLookupState,
     MetadataLookupClient,
     TrackHints,
     TrackLookupResult,
@@ -833,27 +834,27 @@ def organize_library(
                 prog.update(hint_done, it.source.name)
             prog.finish_step()
 
-            # Step 2-2 .. 2-(1+len(providers)): Per-provider lookup with live folder/track progress
-            final_by_folder: dict[Path, dict[Path, TrackLookupResult]] = {
-                f: {} for f in folder_hints_map
+            # Step 2-2 .. 2-(1+len(providers)): Per-provider whole-folder lookup with live progress
+            # Never splits leftover tracks piecemeal across providers; sends the full folder (all N tracks)
+            # to the next provider until a complete, close-track-count, native-script album is confirmed.
+            folder_states: dict[Path, FolderLookupState] = {
+                f: FolderLookupState() for f in folder_hints_map
             }
-            prov_by_folder: dict[Path, dict[Path, TrackLookupResult]] = {
-                f: {} for f in folder_hints_map
+            disc_states: dict[Path, FolderLookupState] = {
+                it.source: FolderLookupState() for it in lookup_disc_images
             }
-            disc_final: dict[Path, TrackLookupResult] = {}
-            disc_prov: dict[Path, TrackLookupResult] = {}
 
             for p_idx, provider in enumerate(providers, start=2):
                 p_label = provider_labels.get(provider, f"{provider} 조회")
-                pending_folders: list[tuple[Path, list[TrackHints]]] = []
-                for folder, hints_list in sorted(folder_hints_map.items()):
-                    cands = [h for h in hints_list if h.source not in final_by_folder[folder]]
-                    if cands:
-                        pending_folders.append((folder, cands))
-                pending_discs = [
-                    it for it in lookup_disc_images if it.source not in disc_final
+                pending_folders: list[tuple[Path, list[TrackHints]]] = [
+                    (folder, hints_list)
+                    for folder, hints_list in sorted(folder_hints_map.items())
+                    if not folder_states[folder].finalized
                 ]
-                pending_total = sum(len(c) for _, c in pending_folders) + len(pending_discs)
+                pending_discs = [
+                    it for it in lookup_disc_images if not disc_states[it.source].finalized
+                ]
+                pending_total = sum(len(h) for _, h in pending_folders) + len(pending_discs)
 
                 prog.start_substep(
                     2,
@@ -869,22 +870,26 @@ def organize_library(
                 checked_paths: set[Path] = set()
                 provider_hits = 0
 
-                for folder, cands in pending_folders:
+                for folder, hints_list in pending_folders:
                     folder_label = folder.name or str(folder)
                     if prog.inline:
-                        prog.update(len(checked_paths), f"조회 중: {folder_label}", force=True)
+                        prog.update(
+                            len(checked_paths),
+                            f"조회 중: {folder_label} ({len(hints_list)}곡)",
+                            force=True,
+                        )
 
                     def _on_track(path: Path, name: str, fl: str = folder_label) -> None:
                         checked_paths.add(path)
                         prog.update(len(checked_paths), f"[{fl}] {name}")
 
                     matched = client.lookup_folder_tracks_provider(
-                        provider, cands, on_track_progress=_on_track
+                        provider, hints_list, on_track_progress=_on_track
                     )
-                    provider_hits += client.merge_provider_results(
-                        matched, final_by_folder[folder], prov_by_folder[folder]
+                    provider_hits += client.update_folder_lookup_state(
+                        folder_states[folder], provider, matched, len(hints_list)
                     )
-                    for h in cands:
+                    for h in hints_list:
                         if h.source not in checked_paths:
                             checked_paths.add(h.source)
                             prog.update(len(checked_paths), f"[{folder_label}] {h.source.name}")
@@ -895,8 +900,8 @@ def organize_library(
                         prog.update(len(checked_paths), f"조회 중: {it.source.name}", force=True)
                     res = client.lookup_disc_image_provider(provider, hint)
                     if res is not None:
-                        provider_hits += client.merge_provider_results(
-                            {it.source: res}, disc_final, disc_prov
+                        provider_hits += client.update_folder_lookup_state(
+                            disc_states[it.source], provider, {it.source: res}, 1
                         )
                     checked_paths.add(it.source)
                     prog.update(len(checked_paths), it.source.name)
@@ -983,25 +988,23 @@ def organize_library(
                         logger.warning("[LOOKUP MISS] %s -> %s", it.source, it.lookup_detail)
 
             for folder, items in sorted(lookup_tracks_by_folder.items()):
-                finalized = client.finalize_provider_results(
-                    folder_hints_map[folder], final_by_folder[folder], prov_by_folder[folder]
+                finalized = client.finalize_folder_lookup_state(
+                    folder_hints_map[folder], folder_states[folder]
                 )
                 for it in items:
                     _apply_lookup_res(it, finalized.get(it.source))
                     merge_done += 1
                     prog.update(merge_done, it.source.name)
 
-            if lookup_disc_images:
-                disc_finalized = client.finalize_provider_results(
-                    [disc_hints_map[it.source] for it in lookup_disc_images],
-                    disc_final,
-                    disc_prov,
+            for it in lookup_disc_images:
+                disc_finalized = client.finalize_folder_lookup_state(
+                    [disc_hints_map[it.source]],
+                    disc_states[it.source],
                     is_disc_image=True,
                 )
-                for it in lookup_disc_images:
-                    _apply_lookup_res(it, disc_finalized.get(it.source))
-                    merge_done += 1
-                    prog.update(merge_done, it.source.name)
+                _apply_lookup_res(it, disc_finalized.get(it.source))
+                merge_done += 1
+                prog.update(merge_done, it.source.name)
 
             prog.finish_step(detail=f"반영 {applied_cnt}곡, 유지 {kept_cnt}곡, 미발견 {miss_cnt}곡")
     else:
