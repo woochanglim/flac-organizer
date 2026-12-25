@@ -19,6 +19,163 @@ _DATE_Y_RE = re.compile(r"^\s*(\d{4})\b")
 _FRACTION_RE = re.compile(r"^\s*(\d+)\s*/\s*(\d+)\s*$")
 _INT_RE = re.compile(r"^\s*(\d+)\s*$")
 
+# Characters in Latin-1 / CP1252 that are punctuation/symbols rather than normal European letters;
+# their presence inside words alongside accented Latin chars is a strong mojibake signal.
+_MOJIBAKE_LATIN_SYMBOLS = frozenset(
+    "¤¦§¨©ª«¬®¯°±²³´µ¶·¸¹º»¼½¾¿×÷ƒ€‚„…†‡ˆ‰‹›•˜™"
+)
+_KNOWN_MOJIBAKE_SEQS = ("\ufffd", "ï¿½", "占쏙옙", "・ｽ")
+
+
+def _has_hangul_syllable(text: str) -> bool:
+    return any("\uac00" <= ch <= "\ud7a3" for ch in text)
+
+
+def _has_kana_char(text: str) -> bool:
+    return any("\u3040" <= ch <= "\u30ff" or "\u31f0" <= ch <= "\u31ff" for ch in text)
+
+
+def _has_cjk_char(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def _max_consecutive_high_latin(text: str) -> int:
+    best = 0
+    cur = 0
+    for ch in text:
+        code = ord(ch)
+        if 0x80 <= code <= 0xFF or ch in _MOJIBAKE_LATIN_SYMBOLS:
+            cur += 1
+            if cur > best:
+                best = cur
+        else:
+            cur = 0
+    return best
+
+
+def is_garbled_text(text: str | None) -> bool:
+    """Detect broken tag encodings / mojibake with near-zero false positives on valid text.
+
+    Catches:
+    - Unicode replacement characters (U+FFFD), 'ï¿½', '占쏙옙'
+    - C0 / C1 control characters (e.g. Shift-JIS / UTF-8 / CP949 decoded as Latin-1)
+    - Lossy question-mark corruption ('???', '?? - ???')
+    - UTF-8 bytes mis-decoded as Latin-1 / Windows-1252 / CP932 / CP949
+    - CP949 (EUC-KR) or CP932 (Shift-JIS) bytes mis-decoded as Latin-1 / Windows-1252
+    - Private Use Area / surrogate characters
+    """
+    if not text:
+        return False
+    s = text.strip()
+    if not s:
+        return False
+
+    # 1. Explicit replacement characters / known mojibake markers
+    for seq in _KNOWN_MOJIBAKE_SEQS:
+        if seq in s:
+            return True
+
+    # 2. Control characters (C0 excluding \t\n\r, and C1 0x7F..0x9F) or surrogates / PUA
+    for ch in s:
+        code = ord(ch)
+        if code in (0x09, 0x0A, 0x0D):
+            continue
+        if code < 0x20 or (0x7F <= code <= 0x9F) or (0xD800 <= code <= 0xDFFF) or (0xE000 <= code <= 0xF8FF):
+            return True
+
+    # 3. Lossy question-mark corruption (e.g. '???', '01 ???', '?? - ????')
+    non_space = [ch for ch in s if not ch.isspace()]
+    if "??" in s and non_space:
+        q_count = sum(1 for ch in non_space if ch == "?")
+        non_q_letters = sum(1 for ch in non_space if ch.isalnum())
+        if q_count >= 2 and (q_count / len(non_space) >= 0.5 or non_q_letters == 0):
+            return True
+
+    # 4. Latin-1 / CP1252 mojibake of UTF-8, CP949 (Korean), or CP932 (Japanese)
+    has_non_ascii = any(ord(ch) >= 0x80 for ch in s)
+    if has_non_ascii and not _has_hangul_syllable(s) and not _has_kana_char(s) and not _has_cjk_char(s):
+        has_symbol_marker = any(ch in _MOJIBAKE_LATIN_SYMBOLS for ch in s)
+        consec_high = _max_consecutive_high_latin(s)
+
+        for src_enc in ("latin-1", "cp1252"):
+            try:
+                raw = s.encode(src_enc)
+            except UnicodeEncodeError:
+                continue
+
+            high_bytes = sum(1 for b in raw if b >= 0x80)
+            if high_bytes < 2:
+                continue
+
+            # 4a. Strict UTF-8 round-trip (very high precision: valid European Latin-1 fails UTF-8 decode)
+            try:
+                decoded_utf8 = raw.decode("utf-8")
+                if decoded_utf8 != s and any(ord(c) >= 0x80 for c in decoded_utf8):
+                    return True
+            except UnicodeDecodeError:
+                pass
+
+            # 4b. CP949 / CP932 round-trip when suspicious mojibake indicators are present
+            if has_symbol_marker or consec_high >= 2:
+                try:
+                    decoded_kr = raw.decode("cp949")
+                    if _has_hangul_syllable(decoded_kr) and (
+                        has_symbol_marker or high_bytes / len(raw) >= 0.45 or consec_high >= 3
+                    ):
+                        # Confirm decoded Hangul syllables are normal modern Hangul without weird symbols
+                        hangul_chars = sum(1 for c in decoded_kr if "\uac00" <= c <= "\ud7a3")
+                        if hangul_chars >= 2 or (has_symbol_marker and hangul_chars >= 1):
+                            return True
+                except UnicodeDecodeError:
+                    pass
+
+                try:
+                    decoded_jp = raw.decode("cp932")
+                    if (_has_kana_char(decoded_jp) or _has_cjk_char(decoded_jp)) and (
+                        has_symbol_marker or consec_high >= 3
+                    ):
+                        jp_chars = sum(
+                            1 for c in decoded_jp if _has_kana_char(c) or _has_cjk_char(c)
+                        )
+                        if jp_chars >= 2 or (has_symbol_marker and jp_chars >= 1):
+                            return True
+                except UnicodeDecodeError:
+                    pass
+
+    # 5. Cross-CJK mojibake: UTF-8 bytes mis-decoded as CP932 (Shift-JIS) or CP949 (EUC-KR)
+    if _has_hangul_syllable(s) or _has_kana_char(s) or _has_cjk_char(s):
+        for wrong_enc in ("cp932", "cp949"):
+            try:
+                raw = s.encode(wrong_enc)
+            except UnicodeEncodeError:
+                continue
+            if not any(b >= 0x80 for b in raw):
+                continue
+            try:
+                decoded_utf8 = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                continue
+            if decoded_utf8 != s and len(decoded_utf8) < len(s) and any(
+                ord(c) >= 0x80 for c in decoded_utf8
+            ):
+                return True
+
+    return False
+
+
+def find_garbled_tags(
+    tags: dict[str, list[str]],
+    keys: tuple[str, ...] = ("TITLE", "ALBUM", "ARTIST", "ALBUMARTIST"),
+) -> list[str]:
+    """Return sorted list of tag keys whose values contain broken encoding / mojibake."""
+    upper = {k.upper(): v for k, v in tags.items()}
+    garbled: list[str] = []
+    for key in keys:
+        vals = upper.get(key)
+        if vals and any(is_garbled_text(str(v)) for v in vals):
+            garbled.append(key)
+    return garbled
+
 
 @dataclass(frozen=True)
 class ParsedDate:

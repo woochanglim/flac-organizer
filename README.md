@@ -28,8 +28,12 @@
 - **날짜 부분 표기**: `YYYY-MM-DD` → `[YYYY.MM.DD] Album`, `YYYY-MM` → `[YYYY.MM] Album`, `YYYY` → `[YYYY] Album`, 없음 → `Album`.
 - **동반 파일(Sidecar)**: `.lrc`/`.srt`/`.vtt` 가사는 바뀐 파일명에 맞춰 리네임, 커버 이미지/`.cue`/`.log`는 앨범 폴더로 동반 복사·이동.
 
-### 3. 누락 태그 온라인 자동 보완 (iTunes → Discogs → MusicBrainz) & 일본어·일본 아티스트 규칙
-- 핵심 태그(`ARTIST`/`ALBUMARTIST`, `ALBUM`, `TITLE`, `TRACKNUMBER`)가 없는 파일은 **폴더명과 파일명에서 힌트를 추출**해 **iTunes (Apple Music JP/KR) → Discogs → MusicBrainz** 순서로 자동 조회합니다.
+### 3. 누락·깨진·읽기 불가 태그 온라인 자동 복구 (iTunes → Discogs → MusicBrainz) & 일본어·일본 아티스트 규칙
+- 아래 3가지 경우 모두 **깨진 태그를 무시하고 폴더명과 파일명에서 앨범·곡명 힌트를 추출**해 **iTunes (Apple Music JP/KR) → Discogs → MusicBrainz** 순서로 자동 조회하여 정상 UTF-8 태그로 복구합니다:
+  1. **태그 정보가 누락된 경우** (`ARTIST`/`ALBUMARTIST`, `ALBUM`, `TITLE`, `TRACKNUMBER` 누락)
+  2. **태그 인코딩이 깨진 경우(모지바케)** (EUC-KR/CP949·Shift-JIS/CP932·UTF-8 오디코딩 `¾ÆÀÌÀ¯`/`¶óÀÏ¶ô`/`繧ｫ繝`, `???`, ``, 제어문자 등 자동 감지 — 유럽어 악센트 `Beyoncé`/`Björk`/`Sigur Rós` 등은 오탐 없이 보존)
+  3. **태그 블록이 손상되어 읽을 수 없는 경우** (손상된 FLAC Vorbis Comment / MP3 ID3 헤더 등 — 오디오 스트림 헤더에서 음질 정보를 직접 복구하고, 온라인 조회 성공 시 손상된 태그 블록을 자동 복구한 뒤 정상 태그 기록)
+- 폴더명이 일반적(`Downloads`, `New Folder`, `FLAC` 등)이거나 앨범명 검색이 실패해도 **파일명의 곡명(`01. 곡명`, `아티스트 - 곡명`, `01_곡명` 등)**을 기반으로 iTunes·Discogs·MusicBrainz에서 앨범과 곡명을 역탐색합니다.
   - **`--force-lookup` (또는 `config.toml`의 `lookup.force_update = true`)**: 기존 태그가 이미 있는 파일도 iTunes → Discogs → MusicBrainz로 강제 재조회해 최신 원문 태그·발매일·장르로 일괄 갱신합니다. (조회 실패 시 기존 태그를 유지하고 가사·커버 아트도 보존합니다.)
   - **항상 원어 최우선**: 기존 태그가 원어(일본어·한국어 등 비라틴 문자)인데 iTunes·Discogs·MusicBrainz에서 원어 태그를 찾지 못하고 영문/로마자 결과만 나온 경우, **기존 원어 태그를 절대 영문으로 덮어쓰지 않고 유지**하며 그 원어 태그에 맞춰 파일명을 정리합니다.
   - **iTunes (JP/KR)** 및 **MusicBrainz**는 별도 API 키 없이 무료로 동작하며, **Discogs**는 `DISCOGS_TOKEN` 환경변수 또는 `config.toml`의 `lookup.discogs_token`을 설정하면 활성화됩니다.

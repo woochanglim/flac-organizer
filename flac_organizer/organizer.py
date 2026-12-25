@@ -38,7 +38,15 @@ from .naming import (
 )
 from .progress import ProgressReporter
 from .replaygain import ReplayGainResult, apply_album_replaygain, resolve_backend
-from .tags import ParsedDate, TagDiff, clean_string, extract_first, normalize_tags
+from .tags import (
+    ParsedDate,
+    TagDiff,
+    clean_string,
+    extract_first,
+    find_garbled_tags,
+    is_garbled_text,
+    normalize_tags,
+)
 
 
 logger = logging.getLogger("flac_organizer")
@@ -107,7 +115,8 @@ class TrackPlan:
     status: str = "planned"  # planned | done | unchanged | skipped | error
     message: str = ""
     # Reflection-level tracking for detailed logs & JSON report
-    tag_source: str = "existing"  # existing | musicbrainz | discogs | not_found
+    tag_source: str = "existing"  # existing | itunes | discogs | musicbrainz | not_found
+    tag_issue: str = "ok"  # ok | missing | garbled | unreadable
     lookup_detail: str = ""
     jp_artist_status: str = "not_applicable"  # applied | already_compliant | not_applicable | unresolved
     jp_artist_detail: str = ""
@@ -163,6 +172,8 @@ class OrganizeReport:
             "tag_source_discogs": sum(1 for t in self.tracks if t.tag_source == "discogs"),
             "tag_source_musicbrainz": sum(1 for t in self.tracks if t.tag_source == "musicbrainz"),
             "tag_source_not_found": sum(1 for t in self.tracks if t.tag_source == "not_found"),
+            "tag_issue_garbled": sum(1 for t in self.tracks if t.tag_issue == "garbled"),
+            "tag_issue_unreadable": sum(1 for t in self.tracks if t.tag_issue == "unreadable"),
             "jp_artist_applied": sum(1 for t in self.tracks if t.jp_artist_status == "applied"),
             "jp_artist_already_compliant": sum(
                 1 for t in self.tracks if t.jp_artist_status == "already_compliant"
@@ -196,6 +207,7 @@ class OrganizeReport:
                     "status": t.status,
                     "action_level": t.action_level,
                     "tag_source": t.tag_source,
+                    "tag_issue": t.tag_issue,
                     "lookup_detail": t.lookup_detail,
                     "jp_artist_status": t.jp_artist_status,
                     "jp_artist_detail": t.jp_artist_detail,
@@ -244,6 +256,8 @@ class _ScannedTrack:
     release_root: Path
     folder_disc_num: int | None = None
     tag_source: str = "existing"
+    tag_issue: str = "ok"  # ok | missing | garbled | unreadable
+    tag_issue_detail: str = ""
     lookup_detail: str = ""
     jp_artist_status: str = "not_applicable"
     jp_artist_detail: str = ""
@@ -269,6 +283,7 @@ class _PreparedTrack:
     release_root: Path
     album_dir_name: str = ""
     tag_source: str = "existing"
+    tag_issue: str = "ok"
     lookup_detail: str = ""
     jp_artist_status: str = "not_applicable"
     jp_artist_detail: str = ""
@@ -404,12 +419,12 @@ def _missing_core_tags(
 
 
 def _tags_native_script_kind(tags: dict[str, list[str]]) -> str | None:
-    """Detect whether core text tags contain a native non-Latin script ('jp', 'kr', 'other', or None)."""
+    """Detect whether clean core text tags contain a native non-Latin script ('jp', 'kr', 'other', or None)."""
     upper = {k.upper(): v for k, v in tags.items()}
     texts = [
         val
         for key in ("TITLE", "ALBUM", "ALBUMARTIST", "ARTIST")
-        if (val := extract_first(upper, key))
+        if (val := extract_first(upper, key)) and not is_garbled_text(val)
     ]
     if any(has_hangul(t) for t in texts):
         return "kr"
@@ -426,7 +441,7 @@ def _has_matching_native_script(tags: dict[str, list[str]], kind: str) -> bool:
     texts = [
         val
         for key in ("TITLE", "ALBUM", "ALBUMARTIST", "ARTIST")
-        if (val := extract_first(upper, key))
+        if (val := extract_first(upper, key)) and not is_garbled_text(val)
     ]
     if kind == "kr":
         return any(has_hangul(t) for t in texts)
@@ -440,15 +455,16 @@ def _merge_lookup_tags(
     lookup_tags: dict[str, list[str]],
     allow_en_artist_for_jp: bool = False,
 ) -> dict[str, list[str]]:
-    """Merge online lookup tags onto existing tags while always prioritizing native-language tags.
+    """Merge online lookup tags onto existing tags while always prioritizing clean native-language tags.
 
-    Never overwrites an existing native (non-Latin) TITLE, ALBUM, ALBUMARTIST, or non-JP ARTIST
+    Garbled/mojibake values in existing tags are discarded so clean online tags replace them.
+    Never overwrites a clean existing native (non-Latin) TITLE, ALBUM, ALBUMARTIST, or non-JP ARTIST
     with a Latin-only / romanized value from online lookup.
     """
     merged: dict[str, list[str]] = {}
     for k, vals in original_raw.items():
         uk = k.upper()
-        cleaned = [v for v in vals if str(v).strip()]
+        cleaned = [v for v in vals if str(v).strip() and not is_garbled_text(str(v))]
         if cleaned:
             merged[uk] = list(cleaned)
 
@@ -458,7 +474,7 @@ def _merge_lookup_tags(
         if not cleaned:
             continue
 
-        # Native-language priority guard: never downgrade an existing native field to Latin-only
+        # Native-language priority guard: never downgrade an existing clean native field to Latin-only
         if uk in ("TITLE", "ALBUM", "ALBUMARTIST", "ARTIST") and uk in merged:
             existing_val = merged[uk][0]
             new_val = cleaned[0]
@@ -695,23 +711,56 @@ def organize_library(
             continue
 
         upper = {k.upper(): v for k, v in raw_tags.items()}
-        album_raw = extract_first(upper, "ALBUM") or ""
+        working = dict(upper)
+        tag_issue = "ok"
+        tag_issue_detail = ""
+
+        if spec.tag_read_error is not None:
+            tag_issue = "unreadable"
+            tag_issue_detail = spec.tag_read_error
+            working = {}
+            logger.warning(
+                "[TAG UNREADABLE] %s (%s) -> will look up album/track from folder & filename",
+                src,
+                spec.tag_read_error,
+            )
+        else:
+            garbled_core = find_garbled_tags(upper, ("TITLE", "ALBUM", "ARTIST", "ALBUMARTIST"))
+            garbled_extra = find_garbled_tags(
+                upper, tuple(k for k in upper.keys() if k not in ("TITLE", "ALBUM", "ARTIST", "ALBUMARTIST"))
+            )
+            for gk in garbled_core + garbled_extra:
+                working.pop(gk, None)
+            if garbled_core:
+                tag_issue = "garbled"
+                tag_issue_detail = f"broken encoding in {', '.join(garbled_core)}"
+                logger.warning(
+                    "[TAG GARBLED] %s (%s) -> will look up album/track from folder & filename",
+                    src,
+                    tag_issue_detail,
+                )
+            elif _missing_core_tags(working, cfg, is_disc_image=spec.is_disc_image):
+                tag_issue = "missing"
+
+        album_raw = extract_first(working, "ALBUM") or ""
         album_key = (src.parent, clean_string(album_raw, cfg.tags).lower())
         scanned.append(
             _ScannedTrack(
                 source=src,
                 spec=spec,
                 original_raw_tags=raw_tags,
-                working_tags=dict(upper),
+                working_tags=working,
                 album_key=album_key,
                 release_root=_release_root_dir(src, input_dir),
                 folder_disc_num=_extract_folder_disc_num(src, input_dir),
+                tag_issue=tag_issue,
+                tag_issue_detail=tag_issue_detail,
             )
         )
         prog.update(idx, src.name)
     prog.finish_step()
 
-    # 2. Online metadata lookup (missing core tags only, or ALL files when force_update=True)
+    # 2. Online metadata lookup (missing/garbled/unreadable tags, or ALL files when force_update=True)
     if client is not None:
         lookup_tracks_by_folder: dict[Path, list[_ScannedTrack]] = defaultdict(list)
         lookup_disc_images: list[_ScannedTrack] = []
@@ -720,7 +769,11 @@ def organize_library(
             has_missing = _missing_core_tags(
                 item.working_tags, cfg, is_disc_image=item.spec.is_disc_image
             )
-            if cfg.lookup.force_update or has_missing:
+            if (
+                cfg.lookup.force_update
+                or has_missing
+                or item.tag_issue in ("garbled", "unreadable")
+            ):
                 if item.spec.is_disc_image:
                     lookup_disc_images.append(item)
                 else:
@@ -734,7 +787,13 @@ def organize_library(
         lookup_tag = "[LOOKUP FORCE]" if cfg.lookup.force_update else "[LOOKUP]"
         for folder, items in sorted(lookup_tracks_by_folder.items()):
             hints_list: list[TrackHints] = [
-                extract_hints_from_path(it.source, input_dir, it.working_tags) for it in items
+                extract_hints_from_path(
+                    it.source,
+                    input_dir,
+                    it.working_tags,
+                    ignore_existing_tags=(it.tag_issue == "unreadable"),
+                )
+                for it in items
             ]
             logger.info(
                 "%s Resolving %d track(s) in %s via %s",
@@ -745,10 +804,13 @@ def organize_library(
             )
             lookup_results: dict[Path, TrackLookupResult] = client.lookup_folder_tracks(hints_list)
             for it in items:
-                had_complete_tags = not _missing_core_tags(
-                    it.working_tags, cfg, is_disc_image=it.spec.is_disc_image
+                had_complete_tags = (
+                    it.tag_issue == "ok"
+                    and not _missing_core_tags(
+                        it.working_tags, cfg, is_disc_image=it.spec.is_disc_image
+                    )
                 )
-                existing_native_kind = _tags_native_script_kind(it.original_raw_tags)
+                existing_native_kind = _tags_native_script_kind(it.working_tags)
                 res = lookup_results.get(it.source)
                 if res and res.provider != "not_found" and res.tags:
                     if (
@@ -769,16 +831,17 @@ def organize_library(
                     else:
                         allow_en_jp = res.jp_artist_status in ("applied", "already_compliant")
                         it.working_tags = _merge_lookup_tags(
-                            it.original_raw_tags,
+                            it.working_tags,
                             res.tags,
                             allow_en_artist_for_jp=allow_en_jp,
                         )
                         it.tag_source = res.provider
-                        it.lookup_detail = (
-                            f"{res.detail} [force-updated]"
-                            if (cfg.lookup.force_update and had_complete_tags)
-                            else res.detail
-                        )
+                        detail_suffix = ""
+                        if it.tag_issue in ("garbled", "unreadable"):
+                            detail_suffix = f" [repaired {it.tag_issue} tags]"
+                        elif cfg.lookup.force_update and had_complete_tags:
+                            detail_suffix = " [force-updated]"
+                        it.lookup_detail = f"{res.detail}{detail_suffix}"
                         it.jp_artist_status = res.jp_artist_status
                         it.jp_artist_detail = res.jp_artist_detail
                         album_raw = extract_first(it.working_tags, "ALBUM") or ""
@@ -802,17 +865,28 @@ def organize_library(
                         )
                     else:
                         it.tag_source = "not_found"
-                        it.lookup_detail = miss_detail
+                        if it.tag_issue in ("garbled", "unreadable") and it.tag_issue_detail:
+                            it.lookup_detail = f"{it.tag_issue} ({it.tag_issue_detail}); {miss_detail}"
+                        else:
+                            it.lookup_detail = miss_detail
                         logger.warning("[LOOKUP MISS] %s -> %s", it.source, it.lookup_detail)
                 lookup_done += 1
                 prog.update(lookup_done, it.source.name)
 
         for it in lookup_disc_images:
-            had_complete_tags = not _missing_core_tags(
-                it.working_tags, cfg, is_disc_image=it.spec.is_disc_image
+            had_complete_tags = (
+                it.tag_issue == "ok"
+                and not _missing_core_tags(
+                    it.working_tags, cfg, is_disc_image=it.spec.is_disc_image
+                )
             )
-            existing_native_kind = _tags_native_script_kind(it.original_raw_tags)
-            hint = extract_hints_from_path(it.source, input_dir, it.working_tags)
+            existing_native_kind = _tags_native_script_kind(it.working_tags)
+            hint = extract_hints_from_path(
+                it.source,
+                input_dir,
+                it.working_tags,
+                ignore_existing_tags=(it.tag_issue == "unreadable"),
+            )
             res = client.lookup_disc_image(hint)
             if res.provider != "not_found" and res.tags:
                 if (
@@ -833,16 +907,17 @@ def organize_library(
                 else:
                     allow_en_jp = res.jp_artist_status in ("applied", "already_compliant")
                     it.working_tags = _merge_lookup_tags(
-                        it.original_raw_tags,
+                        it.working_tags,
                         res.tags,
                         allow_en_artist_for_jp=allow_en_jp,
                     )
                     it.tag_source = res.provider
-                    it.lookup_detail = (
-                        f"{res.detail} [force-updated]"
-                        if (cfg.lookup.force_update and had_complete_tags)
-                        else res.detail
-                    )
+                    detail_suffix = ""
+                    if it.tag_issue in ("garbled", "unreadable"):
+                        detail_suffix = f" [repaired {it.tag_issue} tags]"
+                    elif cfg.lookup.force_update and had_complete_tags:
+                        detail_suffix = " [force-updated]"
+                    it.lookup_detail = f"{res.detail}{detail_suffix}"
                     it.jp_artist_status = res.jp_artist_status
                     it.jp_artist_detail = res.jp_artist_detail
                     album_raw = extract_first(it.working_tags, "ALBUM") or ""
@@ -865,7 +940,10 @@ def organize_library(
                     )
                 else:
                     it.tag_source = "not_found"
-                    it.lookup_detail = res.detail
+                    if it.tag_issue in ("garbled", "unreadable") and it.tag_issue_detail:
+                        it.lookup_detail = f"{it.tag_issue} ({it.tag_issue_detail}); {res.detail}"
+                    else:
+                        it.lookup_detail = res.detail
                     logger.warning("[LOOKUP MISS] %s -> %s", it.source, it.lookup_detail)
             lookup_done += 1
             prog.update(lookup_done, it.source.name)
@@ -967,6 +1045,7 @@ def organize_library(
                         status="planned",
                         action_level="replaygain_only",
                         tag_source=item.tag_source,
+                        tag_issue=item.tag_issue,
                         lookup_detail=item.lookup_detail,
                         jp_artist_status="not_applicable",
                         message=f"tags not found -> ReplayGain only ({reason})",
@@ -994,6 +1073,7 @@ def organize_library(
                         status="skipped",
                         action_level="skipped",
                         tag_source=item.tag_source,
+                        tag_issue=item.tag_issue,
                         lookup_detail=item.lookup_detail,
                         jp_artist_status=item.jp_artist_status,
                         jp_artist_detail=item.jp_artist_detail,
@@ -1026,6 +1106,7 @@ def organize_library(
                 base_album_dir_name=base_album_dir_name,
                 release_root=item.release_root,
                 tag_source=item.tag_source,
+                tag_issue=item.tag_issue,
                 lookup_detail=item.lookup_detail,
                 jp_artist_status=item.jp_artist_status,
                 jp_artist_detail=item.jp_artist_detail,
@@ -1146,6 +1227,7 @@ def organize_library(
                     is_tag_writable=t.spec.is_tag_writable,
                     is_disc_image=t.spec.is_disc_image,
                     tag_source=t.tag_source,
+                    tag_issue=t.tag_issue,
                     lookup_detail=t.lookup_detail,
                     jp_artist_status=t.jp_artist_status,
                     jp_artist_detail=t.jp_artist_detail,

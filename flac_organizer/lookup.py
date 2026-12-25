@@ -17,7 +17,7 @@ import urllib.parse
 import urllib.request
 
 from .config import LookupConfig
-from .tags import extract_first, parse_date, parse_index_and_total
+from .tags import extract_first, is_garbled_text, parse_date, parse_index_and_total
 
 
 logger = logging.getLogger("flac_organizer.lookup")
@@ -47,11 +47,71 @@ _LEADING_YEAR_DASH_RE = re.compile(
 
 # Filename track prefix patterns
 _FN_DISC_DASH_TRACK_RE = re.compile(
-    r"^\s*(?:[dD](?:isc|isk)?\s*)?(\d{1,2})\s*[-_.]\s*(\d{1,3})\s*(?:[.\-_)\s]+)(.+)$"
+    r"^\s*(?:[dD](?:isc|isk)?\s*|[cC][dD]\s*)?(\d{1,2})\s*[-_.]\s*(\d{1,3})\s*(?:[.\-_)\s]+)(.+)$"
 )
 _FN_3DIGIT_DISC_TRACK_RE = re.compile(r"^\s*([1-9])(\d{2})\s*[.\-_)]\s*(.+)$")
-_FN_TRACK_PREFIX_RE = re.compile(r"^\s*(\d{1,3})\s*(?:\.\s*|\s*-\s*|\)\s*|\s+)(.+)$")
+_FN_BRACKET_TRACK_RE = re.compile(r"^\s*[\[(]\s*(\d{1,3})\s*[\])]\s*[-._\s]*(.+)$")
+_FN_WORD_TRACK_RE = re.compile(r"^\s*(?:track|트랙|トラック)\s*0*(\d{1,3})\s*(?:[.\-_)\s]+)(.+)$", re.IGNORECASE)
+_FN_TRACK_PREFIX_RE = re.compile(r"^\s*(\d{1,3})\s*(?:\.\s*|\s*-\s*|\)\s*|_\s*|\s+)(.+)$")
+_FN_ARTIST_TRACK_TITLE_RE = re.compile(r"^(.+?)\s+-\s+(\d{1,3})\s*(?:\.\s*|\s*-\s*|\s+)(.+)$")
+_FN_PLACEHOLDER_TITLE_RE = re.compile(
+    r"^(?:(?:audio\s*)?track|트랙|トラック)?\s*0*\d{1,3}$",
+    re.IGNORECASE,
+)
 _DISCOGS_POS_RE = re.compile(r"^(?:(?:CD|DISC|DISK)?\s*(\d+)\s*[-.]\s*)?0*(\d+)$", re.IGNORECASE)
+
+# Generic directory names that should NOT be treated as an artist name when parsing parent folders
+_GENERIC_BUCKET_DIRS = frozenset(
+    {
+        "various artist",
+        "various artists",
+        "va",
+        "v.a",
+        "v.a.",
+        "compilation",
+        "compilations",
+        "ost",
+        "soundtrack",
+        "soundtracks",
+        "flac",
+        "alac",
+        "mp3",
+        "aac",
+        "ogg",
+        "dsd",
+        "sacd",
+        "hi-res",
+        "hires",
+        "lossless",
+        "music",
+        "audio",
+        "album",
+        "albums",
+        "inbox",
+        "download",
+        "downloads",
+        "new",
+        "temp",
+        "tmp",
+        "untagged",
+        "_untagged",
+        "test",
+        "test_in",
+        "jpop",
+        "j-pop",
+        "kpop",
+        "k-pop",
+        "pop",
+        "rock",
+        "jazz",
+        "classical",
+        "anime",
+        "etc",
+        "misc",
+        "new folder",
+        "새 폴더",
+    }
+)
 
 
 def has_kana(text: str) -> bool:
@@ -182,44 +242,86 @@ class TrackLookupResult:
     jp_artist_detail: str = ""
 
 
+def _clean_tag_hint(upper: dict[str, list[str]], *keys: str) -> str | None:
+    """Return first non-empty, non-garbled tag value for lookup hinting."""
+    val = extract_first(upper, *keys)
+    if val and not is_garbled_text(val):
+        return val
+    return None
+
+
+def _is_generic_folder_name(name: str | None) -> bool:
+    if not name:
+        return True
+    cleaned = name.strip().lower()
+    return not cleaned or cleaned in _GENERIC_BUCKET_DIRS
+
+
 def extract_hints_from_path(
     src: Path,
     input_dir: Path,
     existing_tags: dict[str, list[str]],
+    *,
+    ignore_existing_tags: bool = False,
 ) -> TrackHints:
-    """Extract artist/album/date/disc/track/title hints from path, filename, and partial tags."""
-    upper = {k.upper(): v for k, v in existing_tags.items()}
+    """Extract artist/album/date/disc/track/title hints from folder path, filename, and clean tags."""
+    upper = {} if ignore_existing_tags else {k.upper(): v for k, v in existing_tags.items()}
     hints = TrackHints(source=src)
 
-    # 1. Parse filename stem
-    stem = _strip_noise(src.stem)
+    # 1. Parse filename stem (convert underscore-only stems to spaces cleanly)
+    raw_stem = src.stem
+    if "_" in raw_stem and " " not in raw_stem:
+        raw_stem = raw_stem.replace("_", " ")
+    stem = _strip_noise(raw_stem)
     fn_disc: int | None = None
     fn_track: int | None = None
     fn_title: str | None = stem or None
     fn_artist: str | None = None
+    fn_album: str | None = None
 
     m = _FN_DISC_DASH_TRACK_RE.match(stem)
     if m:
         fn_disc = int(m.group(1))
         fn_track = int(m.group(2))
         fn_title = m.group(3).strip()
-    else:
-        m = _FN_3DIGIT_DISC_TRACK_RE.match(stem)
-        if m:
-            fn_disc = int(m.group(1))
-            fn_track = int(m.group(2))
-            fn_title = m.group(3).strip()
+    elif (m := _FN_3DIGIT_DISC_TRACK_RE.match(stem)):
+        fn_disc = int(m.group(1))
+        fn_track = int(m.group(2))
+        fn_title = m.group(3).strip()
+    elif (m := _FN_BRACKET_TRACK_RE.match(stem)):
+        fn_track = int(m.group(1))
+        fn_title = m.group(2).strip()
+    elif (m := _FN_WORD_TRACK_RE.match(stem)):
+        fn_track = int(m.group(1))
+        fn_title = m.group(2).strip()
+    elif (m := _FN_TRACK_PREFIX_RE.match(stem)):
+        fn_track = int(m.group(1))
+        fn_title = m.group(2).strip()
+    elif (m := _FN_ARTIST_TRACK_TITLE_RE.match(stem)):
+        left_part = m.group(1).strip()
+        fn_track = int(m.group(2))
+        fn_title = m.group(3).strip()
+        if " - " in left_part:
+            a_part, alb_part = left_part.split(" - ", 1)
+            fn_artist = a_part.strip() or None
+            fn_album = alb_part.strip() or None
         else:
-            m = _FN_TRACK_PREFIX_RE.match(stem)
-            if m:
-                fn_track = int(m.group(1))
-                fn_title = m.group(2).strip()
+            fn_artist = left_part or None
 
-    if fn_title and " - " in fn_title:
-        left, right = fn_title.split(" - ", 1)
-        if left.strip() and right.strip():
-            fn_artist = left.strip()
-            fn_title = right.strip()
+    if fn_title and " - " in fn_title and fn_artist is None:
+        parts = [p.strip() for p in fn_title.split(" - ") if p.strip()]
+        if len(parts) == 2:
+            fn_artist, fn_title = parts[0], parts[1]
+        elif len(parts) >= 3:
+            fn_artist, fn_album, fn_title = parts[0], parts[1], " - ".join(parts[2:])
+
+    # Treat placeholder filenames like '01', 'Track 01', '트랙 01' as track-number-only hints
+    if fn_title and _FN_PLACEHOLDER_TITLE_RE.match(fn_title):
+        if fn_track is None:
+            digits = re.search(r"(\d{1,3})$", fn_title)
+            if digits:
+                fn_track = int(digits.group(1))
+        fn_title = None
 
     # 2. Parse relative folder hierarchy (excluding input_dir itself)
     try:
@@ -239,7 +341,10 @@ def extract_hints_from_path(
     folder_date: str | None = None
 
     if rel_parts:
-        album_raw = _strip_noise(rel_parts[-1])
+        raw_leaf = rel_parts[-1]
+        if "_" in raw_leaf and " " not in raw_leaf:
+            raw_leaf = raw_leaf.replace("_", " ")
+        album_raw = _strip_noise(raw_leaf)
         # Extract date if attached to album folder name
         dm1 = _LEADING_DATE_BRACKET_RE.match(album_raw)
         dm2 = _TRAILING_YEAR_BRACKET_RE.match(album_raw)
@@ -254,26 +359,30 @@ def extract_hints_from_path(
             folder_date = parse_date(dm3.group(1)).format("-")
             album_raw = dm3.group(2).strip()
 
-        if len(rel_parts) >= 2:
-            folder_artist = _strip_noise(rel_parts[-2]) or None
-            folder_album = album_raw or None
+        parent_artist_cand = _strip_noise(rel_parts[-2]) if len(rel_parts) >= 2 else None
+        if _is_generic_folder_name(parent_artist_cand):
+            parent_artist_cand = None
+
+        if " - " in album_raw and (parent_artist_cand is None or len(rel_parts) == 1):
+            left, right = album_raw.split(" - ", 1)
+            folder_artist = left.strip() or parent_artist_cand
+            folder_album = right.strip() or None
         else:
-            if " - " in album_raw:
-                left, right = album_raw.split(" - ", 1)
-                folder_artist = left.strip() or None
-                folder_album = right.strip() or None
-            else:
-                folder_album = album_raw or None
+            folder_artist = parent_artist_cand
+            folder_album = album_raw or None
 
-    # 3. Merge existing non-empty tags (highest priority) with parsed path/filename hints
-    tag_track, _ = parse_index_and_total(extract_first(upper, "TRACKNUMBER"))
-    tag_disc, _ = parse_index_and_total(extract_first(upper, "DISCNUMBER"))
-    tag_date_obj = parse_date(extract_first(upper, "DATE", "ORIGINALDATE", "YEAR"))
+        if _is_generic_folder_name(folder_album):
+            folder_album = None
 
-    hints.albumartist = extract_first(upper, "ALBUMARTIST") or folder_artist
-    hints.artist = extract_first(upper, "ARTIST") or fn_artist or folder_artist
-    hints.album = extract_first(upper, "ALBUM") or folder_album
-    hints.title = extract_first(upper, "TITLE") or fn_title
+    # 3. Merge existing non-empty, non-garbled tags with parsed folder/filename hints
+    tag_track, _ = parse_index_and_total(_clean_tag_hint(upper, "TRACKNUMBER"))
+    tag_disc, _ = parse_index_and_total(_clean_tag_hint(upper, "DISCNUMBER"))
+    tag_date_obj = parse_date(_clean_tag_hint(upper, "DATE", "ORIGINALDATE", "YEAR"))
+
+    hints.albumartist = _clean_tag_hint(upper, "ALBUMARTIST") or folder_artist or fn_artist
+    hints.artist = _clean_tag_hint(upper, "ARTIST") or fn_artist or folder_artist
+    hints.album = _clean_tag_hint(upper, "ALBUM") or folder_album or fn_album
+    hints.title = _clean_tag_hint(upper, "TITLE") or fn_title
     hints.date = (tag_date_obj.format("-") if tag_date_obj else None) or folder_date
     hints.track_num = tag_track if tag_track is not None else fn_track
     hints.disc_num = (
@@ -1119,12 +1228,21 @@ class MetadataLookupClient:
                     elif path not in provisional_matched:
                         provisional_matched[path] = res
 
-        # Merge provisional album matches before single-track song fallback
+        # Merge provisional album matches before filename-based song/album discovery
         combined: dict[Path, TrackLookupResult] = dict(final_matched)
         for path, res in provisional_matched.items():
             combined.setdefault(path, res)
 
-        # Single-track fallback for lone files without album folder match
+        # Filename-based album discovery when folder name didn't yield an album match
+        pending_tracks = [h for h in hints_list if h.source not in combined and h.title]
+        if len(pending_tracks) >= 2:
+            discovered = self._discover_itunes_album_from_filenames(
+                pending_tracks, countries, total_folder_tracks=len(hints_list)
+            )
+            for path, res in discovered.items():
+                combined.setdefault(path, res)
+
+        # Single-track fallback for any remaining files with filename titles
         for h in hints_list:
             if h.source in combined or not h.title:
                 continue
@@ -1133,6 +1251,70 @@ class MetadataLookupClient:
                 combined[h.source] = song_res
 
         return combined
+
+    def _discover_itunes_album_from_filenames(
+        self,
+        pending_hints: list[TrackHints],
+        countries: list[str],
+        total_folder_tracks: int,
+    ) -> dict[Path, TrackLookupResult]:
+        """Discover an iTunes album collectionId from filename track titles when folder album lookup misses."""
+        seed = pending_hints[0]
+        if not seed.title:
+            return {}
+        artist_q = seed.artist or seed.albumartist
+        terms = [f"{artist_q} {seed.title}".strip(), seed.title] if artist_q else [seed.title]
+
+        for country in countries:
+            lang = _ITUNES_LANG_MAP.get(country, "en_us")
+            songs: list[dict[str, Any]] = []
+            for term in terms:
+                params = urllib.parse.urlencode(
+                    {
+                        "term": term,
+                        "media": "music",
+                        "entity": "song",
+                        "country": country,
+                        "lang": lang,
+                        "limit": "5",
+                    }
+                )
+                data = self._get_json("itunes", f"{self.ITUNES_BASE}/search?{params}")
+                songs = [
+                    r
+                    for r in ((data or {}).get("results") or [])
+                    if r.get("wrapperType") == "track" and r.get("collectionId")
+                ]
+                if songs:
+                    break
+            if not songs:
+                continue
+
+            seen_cids: set[str] = set()
+            for song in songs[:3]:
+                if _similarity(seed.title, str(song.get("trackName") or "")) < self.cfg.min_match_score:
+                    continue
+                cid = str(song.get("collectionId") or "")
+                if not cid or cid in seen_cids:
+                    continue
+                seen_cids.add(cid)
+                col_tracks = self._fetch_itunes_collection_tracks(cid, country)
+                if not col_tracks:
+                    continue
+                album_obj = {
+                    "collectionId": cid,
+                    "collectionName": song.get("collectionName") or "",
+                    "artistName": song.get("collectionArtistName") or song.get("artistName") or "",
+                    "artistId": song.get("artistId") or "",
+                    "releaseDate": song.get("releaseDate") or "",
+                    "primaryGenreName": song.get("primaryGenreName") or "",
+                }
+                matched = self._match_hints_to_itunes_tracks(
+                    pending_hints, album_obj, col_tracks, country, total_folder_tracks=total_folder_tracks
+                )
+                if len(matched) >= 2:
+                    return matched
+        return {}
 
     def _match_hints_to_itunes_tracks(
         self,
@@ -1249,27 +1431,31 @@ class MetadataLookupClient:
         if not hint.title:
             return None
         artist_q = hint.artist or hint.albumartist
-        term = f"{artist_q} {hint.title}".strip() if artist_q else hint.title
+        terms = [f"{artist_q} {hint.title}".strip(), hint.title] if artist_q else [hint.title]
         provisional: TrackLookupResult | None = None
 
         for country in countries:
             lang = _ITUNES_LANG_MAP.get(country, "en_us")
-            params = urllib.parse.urlencode(
-                {
-                    "term": term,
-                    "media": "music",
-                    "entity": "song",
-                    "country": country,
-                    "lang": lang,
-                    "limit": "5",
-                }
-            )
-            data = self._get_json("itunes", f"{self.ITUNES_BASE}/search?{params}")
-            songs = [
-                r
-                for r in ((data or {}).get("results") or [])
-                if r.get("wrapperType") == "track"
-            ]
+            songs: list[dict[str, Any]] = []
+            for term in terms:
+                params = urllib.parse.urlencode(
+                    {
+                        "term": term,
+                        "media": "music",
+                        "entity": "song",
+                        "country": country,
+                        "lang": lang,
+                        "limit": "5",
+                    }
+                )
+                data = self._get_json("itunes", f"{self.ITUNES_BASE}/search?{params}")
+                songs = [
+                    r
+                    for r in ((data or {}).get("results") or [])
+                    if r.get("wrapperType") == "track"
+                ]
+                if songs:
+                    break
             if not songs:
                 continue
 
@@ -1357,7 +1543,7 @@ class MetadataLookupClient:
             if release is not None:
                 matched.update(self._match_hints_to_mb_release(hints_list, release))
 
-        # Fallback: single-track recording search for any tracks still unmatched
+        # Fallback: filename-based recording search (and release expansion if a release MBID is found)
         for h in hints_list:
             if h.source in matched:
                 continue
@@ -1365,6 +1551,19 @@ class MetadataLookupClient:
                 rec_res = self._lookup_single_mb_recording(h)
                 if rec_res is not None:
                     matched[h.source] = rec_res
+                    remaining = [x for x in hints_list if x.source not in matched]
+                    if remaining and rec_res.release_id:
+                        rel_detail = self._mb_release_cache.get(rec_res.release_id)
+                        if rel_detail is None and rec_res.release_id not in self._mb_release_cache:
+                            detail_url = (
+                                f"{self.MB_BASE}/release/{urllib.parse.quote(rec_res.release_id)}"
+                                "?inc=recordings+artist-credits&fmt=json"
+                            )
+                            rel_detail = self._get_json("musicbrainz", detail_url)
+                            self._mb_release_cache[rec_res.release_id] = rel_detail
+                        if rel_detail is not None:
+                            for p, r in self._match_hints_to_mb_release(remaining, rel_detail).items():
+                                matched.setdefault(p, r)
 
         return matched
 
@@ -1610,15 +1809,25 @@ class MetadataLookupClient:
     def _lookup_single_mb_recording(self, hint: TrackHints) -> TrackLookupResult | None:
         if not hint.title:
             return None
-        q_parts = [f'recording:"{hint.title}"']
         artist_q = hint.artist or hint.albumartist
+        candidate_queries: list[list[str]] = []
+        if artist_q and hint.album:
+            candidate_queries.append(
+                [f'recording:"{hint.title}"', f'artist:"{artist_q}"', f'release:"{hint.album}"']
+            )
         if artist_q:
-            q_parts.append(f'artist:"{artist_q}"')
-        if hint.album:
-            q_parts.append(f'release:"{hint.album}"')
-        q = urllib.parse.quote(" AND ".join(q_parts))
-        data = self._get_json("musicbrainz", f"{self.MB_BASE}/recording/?query={q}&fmt=json&limit=5")
-        recs = (data or {}).get("recordings") or []
+            candidate_queries.append([f'recording:"{hint.title}"', f'artist:"{artist_q}"'])
+        if hint.album and not artist_q:
+            candidate_queries.append([f'recording:"{hint.title}"', f'release:"{hint.album}"'])
+        candidate_queries.append([f'recording:"{hint.title}"'])
+
+        recs: list[dict[str, Any]] = []
+        for q_parts in candidate_queries:
+            q = urllib.parse.quote(" AND ".join(q_parts))
+            data = self._get_json("musicbrainz", f"{self.MB_BASE}/recording/?query={q}&fmt=json&limit=5")
+            recs = (data or {}).get("recordings") or []
+            if recs:
+                break
         if not recs:
             return None
 
@@ -1706,22 +1915,38 @@ class MetadataLookupClient:
     ) -> dict[Path, TrackLookupResult]:
         album_hint = next((h.album for h in hints_list if h.album), None)
         artist_hint = next((h.albumartist or h.artist for h in hints_list if (h.albumartist or h.artist)), None)
-        if not album_hint:
-            return {}
+        title_hint = next((h.title for h in hints_list if h.title), None)
 
-        params: dict[str, str] = {"type": "release", "release_title": album_hint, "per_page": "10"}
-        if artist_hint:
-            params["artist"] = artist_hint
-        url = f"{self.DISCOGS_BASE}/database/search?{urllib.parse.urlencode(params)}"
-        data = self._get_json("discogs", url, extra_headers=self._discogs_headers())
-        results = (data or {}).get("results") or []
+        search_attempts: list[dict[str, str]] = []
+        if album_hint:
+            if artist_hint:
+                search_attempts.append(
+                    {"type": "release", "release_title": album_hint, "artist": artist_hint, "per_page": "10"}
+                )
+            search_attempts.append({"type": "release", "release_title": album_hint, "per_page": "10"})
+        if title_hint:
+            if artist_hint:
+                search_attempts.append(
+                    {"type": "release", "track": title_hint, "artist": artist_hint, "per_page": "10"}
+                )
+            search_attempts.append({"type": "release", "track": title_hint, "per_page": "10"})
+
+        results: list[dict[str, Any]] = []
+        for params in search_attempts:
+            url = f"{self.DISCOGS_BASE}/database/search?{urllib.parse.urlencode(params)}"
+            data = self._get_json("discogs", url, extra_headers=self._discogs_headers())
+            results = (data or {}).get("results") or []
+            if results:
+                break
         if not results:
             return {}
+
+        target_query = f"{artist_hint or ''} {album_hint or title_hint or ''}".strip()
 
         def _score_discogs(item: dict[str, Any]) -> float:
             title = str(item.get("title") or "")
             country = str(item.get("country") or "").lower()
-            s = _similarity(f"{artist_hint or ''} {album_hint}".strip(), title) * 100.0
+            s = _similarity(target_query, title) * 100.0
             if self.cfg.prefer_japanese_script:
                 if country == "japan":
                     s += 20.0

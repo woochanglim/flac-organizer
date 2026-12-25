@@ -121,7 +121,7 @@ class LookupConfig:
     normalize_japanese_artist: bool = True
     # Optional Discogs Personal Access Token (falls back to DISCOGS_TOKEN env var)
     discogs_token: str | None = None
-    user_agent: str = "flac-organizer/1.6.0 (https://github.com/woochanglim/flac-organizer)"
+    user_agent: str = "flac-organizer/1.7.0 (https://github.com/woochanglim/flac-organizer)"
     timeout_seconds: float = 10.0
     rate_limit_seconds: float = 1.1
     max_retries: int = 2

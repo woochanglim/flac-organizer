@@ -14,7 +14,9 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
+import shutil
 import struct
+import subprocess
 
 from mutagen.aac import AAC
 from mutagen.dsdiff import DSDIFF
@@ -39,7 +41,7 @@ from mutagen.id3 import (
     TXXX,
     USLT,
 )
-from mutagen.mp3 import MP3
+from mutagen.mp3 import MP3, MPEGInfo
 from mutagen.mp4 import MP4, MP4FreeForm
 from mutagen.oggvorbis import OggVorbis
 
@@ -67,6 +69,7 @@ class AudioSpec:
     is_disc_image: bool = False  # True for SACD .iso
     is_tag_writable: bool = True
     replaygain_supported: bool = True
+    tag_read_error: str | None = None
 
 
 def format_sample_rate_khz(sample_rate: int) -> str:
@@ -555,113 +558,460 @@ def _apply_canonical_to_mp4(mp4: MP4, tags: dict[str, list[str]]) -> None:
         mp4.tags[atom_name] = [MP4FreeForm(v.encode("utf-8")) for v in tags[key]]
 
 
+# --- Fallback stream-only readers when tag headers/blocks are unreadable ---
+
+
+def _fallback_read_flac_spec(path: Path, err: str) -> AudioSpec | None:
+    try:
+        with path.open("rb") as f:
+            header = f.read(42)
+    except OSError:
+        return None
+    if len(header) < 42 or header[:4] != b"fLaC":
+        return None
+    block_type = header[4] & 0x7F
+    block_len = int.from_bytes(header[5:8], "big")
+    if block_type != 0 or block_len < 34:
+        return None
+    # STREAMINFO bytes 10..17 (offset 18..26 in file) pack:
+    # 20-bit sample_rate | 3-bit (channels-1) | 5-bit (bps-1) | 36-bit total_samples
+    packed = int.from_bytes(header[18:26], "big")
+    sample_rate = (packed >> 44) & 0xFFFFF
+    bits_per_sample = ((packed >> 36) & 0x1F) + 1
+    if sample_rate <= 0 or bits_per_sample <= 0:
+        return None
+    return AudioSpec(
+        codec="flac",
+        ext=".flac",
+        bits_per_sample=bits_per_sample,
+        sample_rate=sample_rate,
+        is_tag_writable=True,
+        replaygain_supported=True,
+        tag_read_error=err,
+    )
+
+
+def _find_mpeg_sync_offset(data: bytes) -> int | None:
+    """Locate the first plausible MPEG Layer III sync frame offset in raw bytes."""
+    n = len(data)
+    for i in range(max(0, n - 4)):
+        if data[i] == 0xFF and (data[i + 1] & 0xE0) == 0xE0:
+            # Verify non-reserved MPEG version (bits 4-3 != 01) and layer (bits 2-1 != 00)
+            ver = (data[i + 1] >> 3) & 0x03
+            layer = (data[i + 1] >> 1) & 0x03
+            br_idx = (data[i + 2] >> 4) & 0x0F
+            sr_idx = (data[i + 2] >> 2) & 0x03
+            if ver != 1 and layer != 0 and br_idx not in (0, 15) and sr_idx != 3:
+                return i
+    return None
+
+
+def _fallback_read_mp3_spec(path: Path, err: str) -> AudioSpec | None:
+    try:
+        with path.open("rb") as f:
+            head = f.read(65536)
+            if not head:
+                return None
+            offset = 0
+            if head[:3] == b"ID3" and len(head) >= 10:
+                size_bytes = head[6:10]
+                if all(b < 0x80 for b in size_bytes):
+                    id3_size = (
+                        (size_bytes[0] << 21)
+                        | (size_bytes[1] << 14)
+                        | (size_bytes[2] << 7)
+                        | size_bytes[3]
+                    )
+                    cand = 10 + id3_size
+                    f.seek(0, 2)
+                    if cand < f.tell():
+                        offset = cand
+            # Try mutagen MPEGInfo from declared audio offset, or scan for first sync frame
+            for try_off in (offset, _find_mpeg_sync_offset(head)):
+                if try_off is None:
+                    continue
+                try:
+                    f.seek(try_off)
+                    info = MPEGInfo(f, try_off)
+                    return AudioSpec(
+                        codec="mp3",
+                        ext=".mp3",
+                        sample_rate=getattr(info, "sample_rate", None),
+                        bitrate=getattr(info, "bitrate", None),
+                        is_tag_writable=True,
+                        replaygain_supported=True,
+                        tag_read_error=err,
+                    )
+                except Exception:
+                    continue
+            if head[:3] == b"ID3" or _find_mpeg_sync_offset(head) is not None:
+                return AudioSpec(
+                    codec="mp3",
+                    ext=".mp3",
+                    is_tag_writable=True,
+                    replaygain_supported=True,
+                    tag_read_error=err,
+                )
+    except OSError:
+        return None
+    return None
+
+
+def _fallback_read_ogg_spec(path: Path, ext: str, err: str) -> AudioSpec | None:
+    try:
+        with path.open("rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return None
+    if len(head) < 32 or head[:4] != b"OggS":
+        return None
+    sample_rate: int | None = None
+    bitrate: int | None = None
+    idx = head.find(b"\x01vorbis")
+    if idx != -1 and idx + 28 <= len(head):
+        sample_rate = struct.unpack_from("<I", head, idx + 12)[0] or None
+        br_nom = struct.unpack_from("<i", head, idx + 20)[0]
+        if br_nom > 0:
+            bitrate = br_nom
+    return AudioSpec(
+        codec="ogg",
+        ext=ext,
+        sample_rate=sample_rate,
+        bitrate=bitrate,
+        is_tag_writable=True,
+        replaygain_supported=True,
+        tag_read_error=err,
+    )
+
+
+def _fallback_read_m4a_spec(path: Path, err: str) -> AudioSpec | None:
+    try:
+        with path.open("rb") as f:
+            head = f.read(131072)
+    except OSError:
+        return None
+    if len(head) < 12 or head[4:8] != b"ftyp":
+        return None
+    is_alac = b"alac" in head
+    return AudioSpec(
+        codec="alac" if is_alac else "aac",
+        ext=".m4a",
+        bits_per_sample=16 if is_alac else None,
+        sample_rate=44100 if is_alac else None,
+        is_tag_writable=True,
+        replaygain_supported=True,
+        tag_read_error=err,
+    )
+
+
+def _fallback_read_dsf_spec(path: Path, err: str) -> AudioSpec | None:
+    try:
+        with path.open("rb") as f:
+            head = f.read(96)
+    except OSError:
+        return None
+    if len(head) < 64 or head[:4] != b"DSD ":
+        return None
+    fmt_idx = head.find(b"fmt ")
+    sample_rate: int | None = None
+    if fmt_idx != -1 and fmt_idx + 32 <= len(head):
+        sample_rate = struct.unpack_from("<I", head, fmt_idx + 28)[0] or None
+    return AudioSpec(
+        codec="dsd",
+        ext=".dsf",
+        bits_per_sample=1,
+        sample_rate=sample_rate,
+        is_tag_writable=True,
+        replaygain_supported=False,
+        tag_read_error=err,
+    )
+
+
+def _fallback_read_dff_spec(path: Path, err: str) -> AudioSpec | None:
+    try:
+        with path.open("rb") as f:
+            head = f.read(256)
+    except OSError:
+        return None
+    if len(head) < 32 or head[:4] != b"FRM8":
+        return None
+    fs_idx = head.find(b"FS  ")
+    sample_rate: int | None = None
+    if fs_idx != -1 and fs_idx + 16 <= len(head):
+        sample_rate = struct.unpack_from(">I", head, fs_idx + 12)[0] or None
+    return AudioSpec(
+        codec="dsd",
+        ext=".dff",
+        bits_per_sample=1,
+        sample_rate=sample_rate,
+        is_tag_writable=True,
+        replaygain_supported=False,
+        tag_read_error=err,
+    )
+
+
+def _fallback_read_aac_spec(path: Path, err: str) -> AudioSpec | None:
+    try:
+        with path.open("rb") as f:
+            head = f.read(4096)
+    except OSError:
+        return None
+    if len(head) < 4:
+        return None
+    has_adts = any(
+        head[i] == 0xFF and (head[i + 1] & 0xF6) == 0xF0 for i in range(len(head) - 2)
+    )
+    if not (head[:3] == b"ID3" or has_adts):
+        return None
+    return AudioSpec(
+        codec="aac",
+        ext=".aac",
+        is_tag_writable=False,
+        replaygain_supported=False,
+        tag_read_error=err,
+    )
+
+
+def _strip_corrupt_mp3_id3_header(path: Path) -> bool:
+    """Remove a corrupt leading ID3v2 header from an MP3 file so fresh ID3 tags can be written."""
+    try:
+        ID3.delete(path)
+        return True
+    except Exception:
+        pass
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    if raw[:3] != b"ID3" or len(raw) < 12:
+        return False
+    sync_off = _find_mpeg_sync_offset(raw[:65536])
+    if sync_off is None or sync_off < 10:
+        size_bytes = raw[6:10]
+        if all(b < 0x80 for b in size_bytes):
+            cand = 10 + (
+                (size_bytes[0] << 21)
+                | (size_bytes[1] << 14)
+                | (size_bytes[2] << 7)
+                | size_bytes[3]
+            )
+            if 10 < cand < len(raw):
+                sync_off = cand
+    if sync_off is None or sync_off >= len(raw):
+        return False
+    path.write_bytes(raw[sync_off:])
+    return True
+
+
+def _repair_corrupt_flac_vorbis_comment(path: Path) -> bool:
+    """Neutralize a corrupt VORBIS_COMMENT metadata block (type 4 -> PADDING type 1) in pure Python.
+
+    Converting the corrupt VORBIS_COMMENT block into a zeroed PADDING block preserves
+    STREAMINFO, PICTURE (cover art), SEEKTABLE, and all audio frames byte-for-byte,
+    allowing mutagen.flac.FLAC to open the file and write clean UTF-8 tags into the padding.
+    """
+    try:
+        data = bytearray(path.read_bytes())
+    except OSError:
+        return False
+    if len(data) < 42 or data[:4] != b"fLaC":
+        return False
+
+    pos = 4
+    repaired = False
+    while pos + 4 <= len(data):
+        hdr = data[pos]
+        is_last = bool(hdr & 0x80)
+        btype = hdr & 0x7F
+        blen = int.from_bytes(data[pos + 1 : pos + 4], "big")
+        if pos + 4 + blen > len(data):
+            break
+        if btype == 4:  # VORBIS_COMMENT -> convert to PADDING (type 1)
+            data[pos] = (0x80 if is_last else 0x00) | 1
+            data[pos + 4 : pos + 4 + blen] = b"\x00" * blen
+            repaired = True
+        pos += 4 + blen
+        if is_last:
+            break
+
+    if repaired:
+        try:
+            path.write_bytes(bytes(data))
+            return True
+        except OSError:
+            return False
+
+    exe = shutil.which("metaflac")
+    if not exe:
+        return False
+    proc = subprocess.run(
+        [exe, "--remove", "--block-type=VORBIS_COMMENT", str(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return proc.returncode == 0
+
+
 # --- Public unified read/write API ---
 
 
 def read_audio_info_and_tags(path: Path) -> tuple[AudioSpec, dict[str, list[str]]]:
-    """Read technical AudioSpec and canonical uppercase tag dict for any supported audio file."""
+    """Read technical AudioSpec and canonical uppercase tag dict for any supported audio file.
+
+    If the audio stream is valid but the tag container is corrupted or unreadable, returns
+    an AudioSpec with `tag_read_error` populated and an empty tag dict so callers can recover
+    metadata from folder/filename online lookup instead of failing immediately.
+    """
     ext = path.suffix.lower()
 
     if ext == ".flac":
-        audio = FLAC(path)
-        tags = {k.upper(): list(v) for k, v in (audio.tags.items() if audio.tags else [])}
-        spec = AudioSpec(
-            codec="flac",
-            ext=ext,
-            bits_per_sample=getattr(audio.info, "bits_per_sample", None),
-            sample_rate=getattr(audio.info, "sample_rate", None),
-            bitrate=getattr(audio.info, "bitrate", None),
-            is_tag_writable=True,
-            replaygain_supported=True,
-        )
-        return spec, tags
+        try:
+            audio = FLAC(path)
+            tags = {k.upper(): list(v) for k, v in (audio.tags.items() if audio.tags else [])}
+            spec = AudioSpec(
+                codec="flac",
+                ext=ext,
+                bits_per_sample=getattr(audio.info, "bits_per_sample", None),
+                sample_rate=getattr(audio.info, "sample_rate", None),
+                bitrate=getattr(audio.info, "bitrate", None),
+                is_tag_writable=True,
+                replaygain_supported=True,
+            )
+            return spec, tags
+        except Exception as exc:
+            fb = _fallback_read_flac_spec(path, str(exc))
+            if fb is not None:
+                return fb, {}
+            raise
 
     if ext in (".ogg", ".oga"):
-        audio = OggVorbis(path)
-        tags = {k.upper(): list(v) for k, v in (audio.tags.items() if audio.tags else [])}
-        spec = AudioSpec(
-            codec="ogg",
-            ext=ext,
-            sample_rate=getattr(audio.info, "sample_rate", None),
-            bitrate=getattr(audio.info, "bitrate", None),
-            is_tag_writable=True,
-            replaygain_supported=True,
-        )
-        return spec, tags
+        try:
+            audio = OggVorbis(path)
+            tags = {k.upper(): list(v) for k, v in (audio.tags.items() if audio.tags else [])}
+            spec = AudioSpec(
+                codec="ogg",
+                ext=ext,
+                sample_rate=getattr(audio.info, "sample_rate", None),
+                bitrate=getattr(audio.info, "bitrate", None),
+                is_tag_writable=True,
+                replaygain_supported=True,
+            )
+            return spec, tags
+        except Exception as exc:
+            fb = _fallback_read_ogg_spec(path, ext, str(exc))
+            if fb is not None:
+                return fb, {}
+            raise
 
     if ext == ".mp3":
-        audio = MP3(path)
-        tags = _id3_to_canonical(audio.tags)
-        spec = AudioSpec(
-            codec="mp3",
-            ext=ext,
-            sample_rate=getattr(audio.info, "sample_rate", None),
-            bitrate=getattr(audio.info, "bitrate", None),
-            is_tag_writable=True,
-            replaygain_supported=True,
-        )
-        return spec, tags
+        try:
+            audio = MP3(path)
+            tags = _id3_to_canonical(audio.tags)
+            spec = AudioSpec(
+                codec="mp3",
+                ext=ext,
+                sample_rate=getattr(audio.info, "sample_rate", None),
+                bitrate=getattr(audio.info, "bitrate", None),
+                is_tag_writable=True,
+                replaygain_supported=True,
+            )
+            return spec, tags
+        except Exception as exc:
+            fb = _fallback_read_mp3_spec(path, str(exc))
+            if fb is not None:
+                return fb, {}
+            raise
 
     if ext == ".m4a":
-        audio = MP4(path)
-        tags = _mp4_to_canonical(audio)
-        codec_str = str(getattr(audio.info, "codec", "") or "").lower()
-        is_alac = "alac" in codec_str
-        spec = AudioSpec(
-            codec="alac" if is_alac else "aac",
-            ext=ext,
-            bits_per_sample=getattr(audio.info, "bits_per_sample", None) if is_alac else None,
-            sample_rate=getattr(audio.info, "sample_rate", None),
-            bitrate=getattr(audio.info, "bitrate", None),
-            is_tag_writable=True,
-            replaygain_supported=True,
-        )
-        return spec, tags
+        try:
+            audio = MP4(path)
+            tags = _mp4_to_canonical(audio)
+            codec_str = str(getattr(audio.info, "codec", "") or "").lower()
+            is_alac = "alac" in codec_str
+            spec = AudioSpec(
+                codec="alac" if is_alac else "aac",
+                ext=ext,
+                bits_per_sample=getattr(audio.info, "bits_per_sample", None) if is_alac else None,
+                sample_rate=getattr(audio.info, "sample_rate", None),
+                bitrate=getattr(audio.info, "bitrate", None),
+                is_tag_writable=True,
+                replaygain_supported=True,
+            )
+            return spec, tags
+        except Exception as exc:
+            fb = _fallback_read_m4a_spec(path, str(exc))
+            if fb is not None:
+                return fb, {}
+            raise
 
     if ext == ".aac":
-        audio = AAC(path)
         try:
-            id3 = ID3(path)
-        except ID3NoHeaderError:
-            id3 = None
-        tags = _id3_to_canonical(id3)
-        spec = AudioSpec(
-            codec="aac",
-            ext=ext,
-            sample_rate=getattr(audio.info, "sample_rate", None),
-            bitrate=getattr(audio.info, "bitrate", None),
-            is_tag_writable=False,
-            replaygain_supported=False,
-        )
-        return spec, tags
+            audio = AAC(path)
+            tag_err: str | None = None
+            try:
+                id3 = ID3(path)
+            except ID3NoHeaderError:
+                id3 = None
+            except Exception as id3_exc:
+                id3 = None
+                tag_err = str(id3_exc)
+            tags = _id3_to_canonical(id3)
+            spec = AudioSpec(
+                codec="aac",
+                ext=ext,
+                sample_rate=getattr(audio.info, "sample_rate", None),
+                bitrate=getattr(audio.info, "bitrate", None),
+                is_tag_writable=False,
+                replaygain_supported=False,
+                tag_read_error=tag_err,
+            )
+            return spec, tags
+        except Exception as exc:
+            fb = _fallback_read_aac_spec(path, str(exc))
+            if fb is not None:
+                return fb, {}
+            raise
 
     if ext == ".dsf":
-        audio = DSF(path)
-        tags = _id3_to_canonical(audio.tags)
-        spec = AudioSpec(
-            codec="dsd",
-            ext=ext,
-            bits_per_sample=1,
-            sample_rate=getattr(audio.info, "sample_rate", None),
-            bitrate=getattr(audio.info, "bitrate", None),
-            is_tag_writable=True,
-            replaygain_supported=False,
-        )
-        return spec, tags
+        try:
+            audio = DSF(path)
+            tags = _id3_to_canonical(audio.tags)
+            spec = AudioSpec(
+                codec="dsd",
+                ext=ext,
+                bits_per_sample=1,
+                sample_rate=getattr(audio.info, "sample_rate", None),
+                bitrate=getattr(audio.info, "bitrate", None),
+                is_tag_writable=True,
+                replaygain_supported=False,
+            )
+            return spec, tags
+        except Exception as exc:
+            fb = _fallback_read_dsf_spec(path, str(exc))
+            if fb is not None:
+                return fb, {}
+            raise
 
     if ext == ".dff":
-        audio = DSDIFF(path)
-        tags = _id3_to_canonical(audio.tags)
-        spec = AudioSpec(
-            codec="dsd",
-            ext=ext,
-            bits_per_sample=1,
-            sample_rate=getattr(audio.info, "sample_rate", None),
-            bitrate=getattr(audio.info, "bitrate", None),
-            is_tag_writable=True,
-            replaygain_supported=False,
-        )
-        return spec, tags
+        try:
+            audio = DSDIFF(path)
+            tags = _id3_to_canonical(audio.tags)
+            spec = AudioSpec(
+                codec="dsd",
+                ext=ext,
+                bits_per_sample=1,
+                sample_rate=getattr(audio.info, "sample_rate", None),
+                bitrate=getattr(audio.info, "bitrate", None),
+                is_tag_writable=True,
+                replaygain_supported=False,
+            )
+            return spec, tags
+        except Exception as exc:
+            fb = _fallback_read_dff_spec(path, str(exc))
+            if fb is not None:
+                return fb, {}
+            raise
 
     if ext == ".iso":
         return _read_sacd_iso(path)
@@ -674,7 +1024,12 @@ def write_audio_tags(path: Path, tags: dict[str, list[str]]) -> None:
     ext = path.suffix.lower()
 
     if ext == ".flac":
-        audio = FLAC(path)
+        try:
+            audio = FLAC(path)
+        except Exception:
+            if not _repair_corrupt_flac_vorbis_comment(path):
+                raise
+            audio = FLAC(path)
         if audio.tags is None:
             audio.add_tags()
         audio.tags.clear()
@@ -694,7 +1049,12 @@ def write_audio_tags(path: Path, tags: dict[str, list[str]]) -> None:
         return
 
     if ext == ".mp3":
-        audio = MP3(path)
+        try:
+            audio = MP3(path)
+        except Exception:
+            if not _strip_corrupt_mp3_id3_header(path):
+                raise
+            audio = MP3(path)
         if audio.tags is None:
             audio.add_tags()
         _apply_canonical_to_id3(audio.tags, tags)
