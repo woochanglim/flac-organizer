@@ -101,6 +101,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable iTunes/Discogs/MusicBrainz online lookup and Japanese artist resolution.",
     )
     lookup_group.add_argument(
+        "--force-lookup",
+        action="store_true",
+        help="Force online metadata lookup (iTunes/Discogs/MusicBrainz) to refresh tags even when tags already exist.",
+    )
+    lookup_group.add_argument(
         "--providers",
         default=None,
         help="Comma-separated lookup provider order (default: itunes,discogs,musicbrainz).",
@@ -360,6 +365,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.no_online_lookup:
         cfg.lookup.enabled = False
+    if args.force_lookup:
+        cfg.lookup.force_update = True
     if args.providers is not None:
         cfg.lookup.providers = [p.strip().lower() for p in args.providers.split(",") if p.strip()]
     if args.itunes_countries is not None:

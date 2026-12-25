@@ -397,6 +397,9 @@ def _merge_lookup_tags(
                 "TRACKTOTAL",
                 "DISCNUMBER",
                 "DISCTOTAL",
+                "GENRE",
+                "MUSICBRAINZ_ALBUMID",
+                "MUSICBRAINZ_TRACKID",
             ):
                 merged[uk] = list(cleaned)
     return merged
@@ -539,35 +542,47 @@ def organize_library(
             )
         )
 
-    # 2. Online metadata lookup for files with missing core tags
+    # 2. Online metadata lookup (missing core tags only, or ALL files when force_update=True)
     if client is not None:
-        incomplete_tracks_by_folder: dict[Path, list[_ScannedTrack]] = defaultdict(list)
-        incomplete_disc_images: list[_ScannedTrack] = []
+        lookup_tracks_by_folder: dict[Path, list[_ScannedTrack]] = defaultdict(list)
+        lookup_disc_images: list[_ScannedTrack] = []
 
         for item in scanned:
-            if _missing_core_tags(item.working_tags, cfg, is_disc_image=item.spec.is_disc_image):
+            has_missing = _missing_core_tags(
+                item.working_tags, cfg, is_disc_image=item.spec.is_disc_image
+            )
+            if cfg.lookup.force_update or has_missing:
                 if item.spec.is_disc_image:
-                    incomplete_disc_images.append(item)
+                    lookup_disc_images.append(item)
                 else:
-                    incomplete_tracks_by_folder[item.source.parent].append(item)
+                    lookup_tracks_by_folder[item.source.parent].append(item)
 
-        for folder, items in sorted(incomplete_tracks_by_folder.items()):
+        lookup_tag = "[LOOKUP FORCE]" if cfg.lookup.force_update else "[LOOKUP]"
+        for folder, items in sorted(lookup_tracks_by_folder.items()):
             hints_list: list[TrackHints] = [
                 extract_hints_from_path(it.source, input_dir, it.working_tags) for it in items
             ]
             logger.info(
-                "[LOOKUP] Resolving %d incomplete track(s) in %s via %s",
+                "%s Resolving %d track(s) in %s via %s",
+                lookup_tag,
                 len(items),
                 folder,
                 ",".join(cfg.lookup.providers),
             )
             lookup_results: dict[Path, TrackLookupResult] = client.lookup_folder_tracks(hints_list)
             for it in items:
+                had_complete_tags = not _missing_core_tags(
+                    it.working_tags, cfg, is_disc_image=it.spec.is_disc_image
+                )
                 res = lookup_results.get(it.source)
                 if res and res.provider != "not_found" and res.tags:
                     it.working_tags = _merge_lookup_tags(it.original_raw_tags, res.tags)
                     it.tag_source = res.provider
-                    it.lookup_detail = res.detail
+                    it.lookup_detail = (
+                        f"{res.detail} [force-updated]"
+                        if (cfg.lookup.force_update and had_complete_tags)
+                        else res.detail
+                    )
                     it.jp_artist_status = res.jp_artist_status
                     it.jp_artist_detail = res.jp_artist_detail
                     album_raw = extract_first(it.working_tags, "ALBUM") or ""
@@ -576,21 +591,38 @@ def organize_library(
                         "[LOOKUP OK] %s -> %s (%s) [jp_artist=%s]",
                         it.source.name,
                         res.provider,
-                        res.detail,
+                        it.lookup_detail,
                         res.jp_artist_status,
                     )
                 else:
-                    it.tag_source = "not_found"
-                    it.lookup_detail = res.detail if res else "no online match"
-                    logger.warning("[LOOKUP MISS] %s -> %s", it.source, it.lookup_detail)
+                    miss_detail = res.detail if res else "no online match"
+                    if had_complete_tags:
+                        it.tag_source = "existing"
+                        it.lookup_detail = f"force-lookup miss (kept existing tags): {miss_detail}"
+                        logger.info(
+                            "[LOOKUP MISS -> KEPT EXISTING] %s -> %s",
+                            it.source,
+                            miss_detail,
+                        )
+                    else:
+                        it.tag_source = "not_found"
+                        it.lookup_detail = miss_detail
+                        logger.warning("[LOOKUP MISS] %s -> %s", it.source, it.lookup_detail)
 
-        for it in incomplete_disc_images:
+        for it in lookup_disc_images:
+            had_complete_tags = not _missing_core_tags(
+                it.working_tags, cfg, is_disc_image=it.spec.is_disc_image
+            )
             hint = extract_hints_from_path(it.source, input_dir, it.working_tags)
             res = client.lookup_disc_image(hint)
             if res.provider != "not_found" and res.tags:
                 it.working_tags = _merge_lookup_tags(it.original_raw_tags, res.tags)
                 it.tag_source = res.provider
-                it.lookup_detail = res.detail
+                it.lookup_detail = (
+                    f"{res.detail} [force-updated]"
+                    if (cfg.lookup.force_update and had_complete_tags)
+                    else res.detail
+                )
                 it.jp_artist_status = res.jp_artist_status
                 it.jp_artist_detail = res.jp_artist_detail
                 album_raw = extract_first(it.working_tags, "ALBUM") or ""
@@ -599,13 +631,22 @@ def organize_library(
                     "[LOOKUP OK] %s -> %s (%s) [jp_artist=%s]",
                     it.source.name,
                     res.provider,
-                    res.detail,
+                    it.lookup_detail,
                     res.jp_artist_status,
                 )
             else:
-                it.tag_source = "not_found"
-                it.lookup_detail = res.detail
-                logger.warning("[LOOKUP MISS] %s -> %s", it.source, it.lookup_detail)
+                if had_complete_tags:
+                    it.tag_source = "existing"
+                    it.lookup_detail = f"force-lookup miss (kept existing tags): {res.detail}"
+                    logger.info(
+                        "[LOOKUP MISS -> KEPT EXISTING] %s -> %s",
+                        it.source,
+                        res.detail,
+                    )
+                else:
+                    it.tag_source = "not_found"
+                    it.lookup_detail = res.detail
+                    logger.warning("[LOOKUP MISS] %s -> %s", it.source, it.lookup_detail)
 
     # 3. Infer compilation/shared ALBUMARTIST per source folder + album
     inferred_aa = _infer_group_albumartists(scanned, cfg)

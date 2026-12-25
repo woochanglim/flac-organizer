@@ -1242,3 +1242,123 @@ def test_korean_album_hits_itunes_kr_first_without_touching_discogs_or_mb(tmp_pa
     assert len(called_urls) == 2  # Only KR search + KR lookup!
 
 
+def test_force_lookup_refreshes_existing_tags_and_preserves_on_miss(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+
+    # Track 1: Already has complete (romanized/incomplete-date) tags + custom LYRICS + embedded art
+    _make_real_flac(
+        inbox / "yonezu" / "01.flac",
+        {
+            "artist": "Kenshi Yonezu",
+            "album": "STRAY SHEEP",
+            "date": "2020",
+            "tracknumber": "1",
+            "title": "Campanella",
+            "lyrics": "keep existing lyrics",
+        },
+        embed_picture=True,
+    )
+    # Track 2: Already has complete tags for a private recording NOT found in any online DB
+    _make_real_flac(
+        inbox / "private" / "01.flac",
+        {
+            "artist": "Home Band",
+            "album": "Living Room Tape",
+            "date": "2024-02-02",
+            "tracknumber": "1",
+            "title": "Jam Session",
+        },
+    )
+
+    def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        if "itunes.apple.com/search" in url and "STRAY" in url and "country=JP" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 1522949576,
+                        "artistId": 506704894,
+                        "artistName": "米津玄師",
+                        "collectionName": "STRAY SHEEP",
+                        "trackCount": 1,
+                        "releaseDate": "2020-08-05T07:00:00Z",
+                        "primaryGenreName": "J-Pop",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=1522949576" in url:
+            return {
+                "resultCount": 2,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 1522949576},
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "カムパネルラ",
+                        "artistName": "米津玄師",
+                        "artistId": 506704894,
+                        "trackNumber": 1,
+                        "trackCount": 1,
+                        "discNumber": 1,
+                        "discCount": 1,
+                        "releaseDate": "2020-08-05T07:00:00Z",
+                        "primaryGenreName": "J-Pop",
+                    },
+                ],
+            }
+        if "musicbrainz.org/ws/2/artist" in url and "506704894" not in url:
+            if "%E7%B1%B3%E6%B4%A5" in url or "Yonezu" in url:
+                return {
+                    "artists": [
+                        {
+                            "id": "art-yonezu",
+                            "score": 100,
+                            "name": "米津玄師",
+                            "country": "JP",
+                            "aliases": [{"name": "Kenshi Yonezu", "locale": "en", "primary": True}],
+                        }
+                    ]
+                }
+            return {"artists": []}
+        # Everything else (including private Living Room Tape) returns no match
+        return {}
+
+    cfg = OrganizerConfig(mode="copy")
+    cfg.lookup.force_update = True
+    report = organize_library(
+        inbox,
+        library,
+        cfg,
+        lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_http),
+    )
+
+    assert not report.errors
+
+    # Track 1 refreshed to JP original + Kanji/EN artist + exact date + genre, while preserving lyrics & cover!
+    out1 = library / "米津玄師" / "[2020.08.05] STRAY SHEEP [16Bit-44.1kHz]" / "01. カムパネルラ.flac"
+    assert out1.is_file()
+    a1 = FLAC(out1)
+    assert a1["ALBUMARTIST"] == ["米津玄師"]
+    assert a1["ARTIST"] == ["Kenshi Yonezu"]
+    assert a1["TITLE"] == ["カムパネルラ"]
+    assert a1["DATE"] == ["2020-08-05"]
+    assert a1["GENRE"] == ["J-Pop"]
+    assert a1["LYRICS"] == ["keep existing lyrics"]
+    assert len(a1.pictures) == 1
+
+    # Track 2 not found online -> safely kept existing tags & organized normally!
+    out2 = library / "Home Band" / "[2024.02.02] Living Room Tape [16Bit-44.1kHz]" / "01. Jam Session.flac"
+    assert out2.is_file()
+    assert FLAC(out2)["TITLE"] == ["Jam Session"]
+
+    c = report.summary_counts()
+    assert c["tag_source_itunes"] == 1
+    assert c["tag_source_existing"] == 1
+    assert c["tag_source_not_found"] == 0
+    assert any("[force-updated]" in t.lookup_detail for t in report.tracks)
+    assert any("force-lookup miss (kept existing tags)" in t.lookup_detail for t in report.tracks)
+
+
+
