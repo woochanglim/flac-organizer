@@ -22,6 +22,9 @@
   - **OGG** (`.ogg`, `.oga`): `[320K] [OGG]`, `[192K] [OGG]`
   - **DSD** (`.dsf`, `.dff`, SACD `.iso`): `[DSD64]`, `[DSD128]`, `[DSD256]` (일반 데이터 `.iso`는 `SACDMTOC` 시그니처 검사로 자동 제외)
   - **같은 앨범 내 코덱·음질 혼재 시**: 가장 많은 비율을 차지하는 코덱·음질로 표기하고 맨 끝에 `(v)` 추가 (예: `[24Bit-96kHz] (v)`, `[16Bit-44.1kHz] [ALAC] (v)`)
+- **한 폴더 통합 보장 & 다중 아티스트(`Various Artist`)**:
+  - 하나의 원본 폴더 안에 있는 파일들은 트랙별 `ALBUMARTIST`/`ARTIST`/`ALBUM`/`DATE` 태그가 다르더라도 **절대 여러 폴더로 쪼개지지 않고 하나의 폴더로 유지**됩니다.
+  - 한 폴더 안에 아티스트가 여러 명인 경우 상위 아티스트 폴더를 **`Various Artist`** 로 통합(`Various Artist / [YYYY.mm.dd] Album [음질/코덱] / ...`)하고, 트랙별 개별 `ARTIST` 태그는 그대로 보존합니다.
 - **날짜 부분 표기**: `YYYY-MM-DD` → `[YYYY.MM.DD] Album`, `YYYY-MM` → `[YYYY.MM] Album`, `YYYY` → `[YYYY] Album`, 없음 → `Album`.
 - **동반 파일(Sidecar)**: `.lrc`/`.srt`/`.vtt` 가사는 바뀐 파일명에 맞춰 리네임, 커버 이미지/`.cue`/`.log`는 앨범 폴더로 동반 복사·이동.
 
@@ -40,7 +43,7 @@
   - `copy` 모드(입력 폴더가 `:ro`인 경우): `output/_untagged/<상대경로>`로 원본 그대로 복사 후 ReplayGain만 적용
 
 ### 4. 태그(Vorbis Comment) 일관화 & ReplayGain (Track & Album)
-- 한글 자소 분리(NFD → NFC) 통일, 공백·빈 태그 정리, `TRACKNUMBER`/`TRACKTOTAL`·`DISCNUMBER`/`DISCTOTAL` 분리, `DATE` 표준화, 컴필레이션 `Various Artists` 묶음, 임베디드 커버 아트 보존.
+- 한글 자소 분리(NFD → NFC) 통일, 공백·빈 태그 정리, `TRACKNUMBER`/`TRACKTOTAL`·`DISCNUMBER`/`DISCTOTAL` 분리, `DATE` 표준화, 다중 아티스트 폴더 `Various Artist` 통합, 임베디드 커버 아트 보존.
 - **`rsgain`** (EBU R128 / ReplayGain 2.0, `-18.0 LUFS`, True Peak, `-c p`) 기본 사용, 미설치 시 **`metaflac`** 자동 폴백. 멀티 디스크 포함 앨범 폴더 전체 단위로 Track/Album Gain 일관 계산.
 
 ### 5. 스텝별 실시간 진행률(%) & 상세 로그 / JSON 리포트

@@ -29,9 +29,10 @@ date_tag_style = "iso"
 tracknumber_pad_width = 2
 # DISCNUMBER / DISCTOTAL 자릿수 패딩 (0 -> "1", 2 -> "01")
 discnumber_pad_width = 0
-# ALBUMARTIST가 비어 있을 때 자동 채우기 (컴필레이션은 Various Artists로 처리)
+# ALBUMARTIST가 비어 있을 때 자동 채우기
+# (한 폴더 안에 아티스트가 여러 명이면 쪼개지 않고 아래 폴더명 아래 하나의 폴더로 통합)
 fill_missing_albumartist = true
-various_artists_name = "Various Artists"
+various_artists_name = "Various Artist"
 # 빈 값 태그 제거
 remove_empty_tags = true
 # 레거시 TOTALTRACKS/TOTALDISCS -> TRACKTOTAL/DISCTOTAL 통일

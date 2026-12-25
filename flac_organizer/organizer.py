@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 import logging
 import os
@@ -485,19 +485,30 @@ def _merge_lookup_tags(
     return merged
 
 
-def _infer_group_albumartists(
+def _analyze_release_folder_artists(
     scanned: list[_ScannedTrack],
     cfg: OrganizerConfig,
-) -> dict[tuple[Path, str], str]:
-    """Infer ALBUMARTIST per (source_dir, album) group to keep compilations together."""
-    groups: dict[tuple[Path, str], list[_ScannedTrack]] = defaultdict(list)
-    for item in scanned:
-        groups[item.album_key].append(item)
+) -> tuple[dict[Path, str], set[Path]]:
+    """Analyze artist unity per logical source folder (release_root).
 
-    inferred: dict[tuple[Path, str], str] = {}
-    for key, items in groups.items():
-        album_artists: set[str] = set()
-        artists: set[str] = set()
+    Returns:
+        inferred_aa: mapping release_root -> inferred ALBUMARTIST
+        forced_va_roots: set of release_root paths that contain multiple artists or compilation markers
+                         and MUST be unified under cfg.tags.various_artists_name ('Various Artist')
+                         so files in one source folder NEVER split into multiple folders.
+    """
+    groups: dict[Path, list[_ScannedTrack]] = defaultdict(list)
+    for item in scanned:
+        groups[item.release_root].append(item)
+
+    inferred: dict[Path, str] = {}
+    forced_va: set[Path] = set()
+    va_names_lower = {"various artist", "various artists", cfg.tags.various_artists_name.lower()}
+
+    for root, items in groups.items():
+        album_artists: dict[str, str] = {}
+        artists: dict[str, str] = {}
+        effective_artists: dict[str, str] = {}
         is_compilation = False
 
         for item in items:
@@ -505,20 +516,89 @@ def _infer_group_albumartists(
             comp = extract_first(upper, "COMPILATION")
             if comp and comp.lower() in ("1", "true", "yes"):
                 is_compilation = True
-            aa = extract_first(upper, "ALBUMARTIST")
-            if aa:
-                album_artists.add(clean_string(aa, cfg.tags))
-            ar = extract_first(upper, "ARTIST")
-            if ar:
-                artists.add(clean_string(ar, cfg.tags))
 
-        if len(album_artists) == 1:
-            inferred[key] = next(iter(album_artists))
-        elif is_compilation or len(artists) > 1:
-            inferred[key] = cfg.tags.various_artists_name
+            aa_raw = extract_first(upper, "ALBUMARTIST")
+            ar_raw = extract_first(upper, "ARTIST")
+            aa = clean_string(aa_raw, cfg.tags) if aa_raw else None
+            ar = clean_string(ar_raw, cfg.tags) if ar_raw else None
+
+            if aa:
+                if aa.lower() in va_names_lower:
+                    is_compilation = True
+                else:
+                    album_artists.setdefault(aa.lower(), aa)
+            if ar:
+                artists.setdefault(ar.lower(), ar)
+
+            eff = aa or ar
+            if eff and eff.lower() not in va_names_lower:
+                effective_artists.setdefault(eff.lower(), eff)
+
+        if is_compilation or len(album_artists) > 1 or len(effective_artists) > 1 or (
+            not album_artists and len(artists) > 1
+        ):
+            inferred[root] = cfg.tags.various_artists_name
+            forced_va.add(root)
+            logger.info(
+                "[MULTI-ARTIST FOLDER] %s -> unifying under %r (%d track(s))",
+                root,
+                cfg.tags.various_artists_name,
+                len(items),
+            )
+        elif len(album_artists) == 1:
+            inferred[root] = next(iter(album_artists.values()))
         elif len(artists) == 1:
-            inferred[key] = next(iter(artists))
-    return inferred
+            inferred[root] = next(iter(artists.values()))
+
+    return inferred, forced_va
+
+
+def _select_unified_folder_album_and_date(
+    rel_items: list[_PreparedTrack],
+    release_root: Path,
+    input_dir: Path,
+) -> tuple[str, ParsedDate | None]:
+    """Select one consistent album name and release date for all tracks from the same source folder."""
+    album_counts: Counter[str] = Counter()
+    album_display: dict[str, str] = {}
+    for t in rel_items:
+        key = t.album.strip().lower()
+        if key:
+            album_counts[key] += 1
+            album_display.setdefault(key, t.album.strip())
+
+    unified_album = rel_items[0].album
+    used_folder_fallback = False
+    if len(album_counts) == 1:
+        unified_album = album_display[next(iter(album_counts))]
+    elif album_counts:
+        top_key, top_cnt = album_counts.most_common(1)[0]
+        # Use majority album name if >= 50% of tracks agree (and at least 2 tracks);
+        # otherwise (e.g. mixed playlist folder where every track is from a different album),
+        # keep the source folder's own name so everything stays cleanly in one folder.
+        if top_cnt * 2 >= len(rel_items) and top_cnt >= 2:
+            unified_album = album_display[top_key]
+        elif release_root != input_dir:
+            folder_hint = extract_hints_from_path(release_root / "_dummy.flac", input_dir, {})
+            unified_album = folder_hint.album or release_root.name
+            used_folder_fallback = True
+        else:
+            unified_album = album_display[top_key]
+
+    date_counts: Counter[ParsedDate] = Counter(t.date for t in rel_items if t.date is not None)
+    unified_date: ParsedDate | None = None
+    if date_counts:
+        top_date_cnt = date_counts.most_common(1)[0][1]
+        if not used_folder_fallback or len(date_counts) == 1 or (
+            top_date_cnt * 2 >= len(rel_items) and top_date_cnt >= 2
+        ):
+            def _date_rank(d: ParsedDate) -> tuple[int, int, int, int, int]:
+                precision = (1 if d.month is not None else 0) + (1 if d.day is not None else 0)
+                return (date_counts[d], precision, d.year, d.month or 0, d.day or 0)
+
+            unified_date = max(date_counts.keys(), key=_date_rank)
+
+    return unified_album, unified_date
 
 
 def _prune_empty_directories(root_dir: Path, ignore_dirs: list[str]) -> list[Path]:
@@ -793,18 +873,22 @@ def organize_library(
     else:
         prog.start_step(2, total_steps, "온라인 태그 조회 (비활성)", 0)
 
-    # 3. Infer compilation/shared ALBUMARTIST per source folder + album
-    inferred_aa = _infer_group_albumartists(scanned, cfg)
+    # 3. Analyze artist unity per logical source folder (release_root)
+    # Multi-artist folders are always unified under cfg.tags.various_artists_name ('Various Artist')
+    # so files inside a single source folder are NEVER split across multiple folders.
+    inferred_aa, forced_va_roots = _analyze_release_folder_artists(scanned, cfg)
 
     # 4. Apply Japanese artist rule + normalize tags
-    # Group first by (release_root, artist_dir, base_album_dir_name) so mixed codecs/qualities
-    # inside the same album release stay together and receive '<dominant> (v)', while distinct
-    # release folders (e.g., CD rip vs Hi-Res rip) remain separated without collision.
+    # Group strictly by release_root so every organized track from one source folder stays in ONE folder.
     prog.start_step(3, total_steps, "태그 정규화 & 아티스트 규칙", len(scanned))
-    prepared_by_release_album: dict[tuple[Path, str, str], list[_PreparedTrack]] = defaultdict(list)
+    prepared_by_release: dict[Path, list[_PreparedTrack]] = defaultdict(list)
     rg_only_tracks: list[TrackPlan] = []
 
     for norm_idx, item in enumerate(scanned, start=1):
+        # Force ALBUMARTIST='Various Artist' on multi-artist folders before JP artist rule & normalization
+        if item.release_root in forced_va_roots:
+            item.working_tags["ALBUMARTIST"] = [cfg.tags.various_artists_name]
+
         if (
             client is not None
             and cfg.lookup.normalize_japanese_artist
@@ -812,7 +896,7 @@ def organize_library(
             and not _missing_core_tags(item.working_tags, cfg, is_disc_image=item.spec.is_disc_image)
         ):
             if cfg.tags.fill_missing_albumartist and "ALBUMARTIST" not in item.working_tags:
-                cand_aa = inferred_aa.get(item.album_key) or extract_first(item.working_tags, "ARTIST")
+                cand_aa = inferred_aa.get(item.release_root) or extract_first(item.working_tags, "ARTIST")
                 if cand_aa:
                     item.working_tags["ALBUMARTIST"] = [cand_aa]
             updated_tags, jp_st, jp_dt = client.apply_japanese_artist_rule(item.working_tags)
@@ -825,8 +909,11 @@ def organize_library(
         norm_tags, _ = normalize_tags(
             item.working_tags,
             cfg.tags,
-            inferred_albumartist=inferred_aa.get(item.album_key),
+            inferred_albumartist=inferred_aa.get(item.release_root),
         )
+        if item.release_root in forced_va_roots:
+            norm_tags["ALBUMARTIST"] = [cfg.tags.various_artists_name]
+
         diffs = (
             _compute_tag_diffs(item.original_raw_tags, norm_tags)
             if item.spec.is_tag_writable
@@ -920,7 +1007,7 @@ def organize_library(
         assert artist is not None and album is not None
         artist_dir = sanitize_component(artist, cfg.naming)
         base_album_dir_name = format_album_folder(album, date, cfg.naming, quality_suffix="")
-        prepared_by_release_album[(item.release_root, artist_dir, base_album_dir_name)].append(
+        prepared_by_release[item.release_root].append(
             _PreparedTrack(
                 source=item.source,
                 spec=item.spec,
@@ -947,21 +1034,50 @@ def organize_library(
         prog.update(norm_idx, item.source.name)
     prog.finish_step()
 
-    # Compute majority quality/codec suffix (with '(v)' when mixed) per release album,
-    # then merge by final target (artist_dir, album_dir_name) for multi-disc resolution.
+    # Keep all tracks from a single release_root unified into ONE target album folder:
+    # - Multiple artists -> Various Artist (with ALBUMARTIST unified on every track)
+    # - Inconsistent album/date tags inside one folder -> unified folder album name & date
+    # - Mixed codecs/qualities -> majority quality badge + '(v)'
+    orig_raw_by_src = {it.source: it.original_raw_tags for it in scanned}
     prepared_by_album: dict[tuple[str, str], list[_PreparedTrack]] = defaultdict(list)
-    for (_, artist_dir, _), rel_items in sorted(prepared_by_release_album.items()):
+
+    for rel_root, rel_items in sorted(prepared_by_release.items()):
+        distinct_artist_dirs = {t.artist_dir.lower() for t in rel_items}
+        is_multi_artist_release = rel_root in forced_va_roots or len(distinct_artist_dirs) > 1
+
+        if is_multi_artist_release:
+            unified_artist = cfg.tags.various_artists_name
+            unified_artist_dir = sanitize_component(unified_artist, cfg.naming)
+        else:
+            unified_artist = rel_items[0].artist
+            unified_artist_dir = rel_items[0].artist_dir
+
+        unified_album, unified_date = _select_unified_folder_album_and_date(
+            rel_items, rel_root, input_dir
+        )
         q_suffix = (
             format_album_quality_suffix([t.spec for t in rel_items])
             if cfg.naming.append_quality_suffix
             else ""
         )
+        final_album_dir_name = format_album_folder(
+            unified_album, unified_date, cfg.naming, quality_suffix=q_suffix
+        )
+
         for t in rel_items:
+            t.artist = unified_artist
+            t.artist_dir = unified_artist_dir
+            t.album = unified_album
+            t.date = unified_date
             t.quality_suffix = q_suffix
-            t.album_dir_name = format_album_folder(
-                t.album, t.date, cfg.naming, quality_suffix=q_suffix
-            )
-            prepared_by_album[(artist_dir, t.album_dir_name)].append(t)
+            t.album_dir_name = final_album_dir_name
+            if is_multi_artist_release and t.normalized_tags.get("ALBUMARTIST") != [unified_artist]:
+                t.normalized_tags["ALBUMARTIST"] = [unified_artist]
+                if t.spec.is_tag_writable:
+                    t.tag_diffs = _compute_tag_diffs(
+                        orig_raw_by_src.get(t.source, {}), t.normalized_tags
+                    )
+            prepared_by_album[(unified_artist_dir, final_album_dir_name)].append(t)
 
     # 5. Determine multi-disc status & DISC1/DISC2 vs flat placement per album
     planned_tracks: list[TrackPlan] = []

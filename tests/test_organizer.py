@@ -631,10 +631,10 @@ def test_e2e_compilation_keeps_various_artists_together(tmp_path: Path) -> None:
     report = organize_library(inbox, library, cfg)
 
     assert not report.errors
-    album_dir = library / "Various Artists" / "[2022.08.15] Summer OST [16Bit-44.1kHz]"
+    album_dir = library / "Various Artist" / "[2022.08.15] Summer OST [16Bit-44.1kHz]"
     t1, t2 = album_dir / "01. Track 1.flac", album_dir / "02. Track 2.flac"
     assert t1.is_file() and t2.is_file()
-    assert FLAC(t1)["ALBUMARTIST"] == ["Various Artists"]
+    assert FLAC(t1)["ALBUMARTIST"] == ["Various Artist"]
     assert FLAC(t1)["REPLAYGAIN_ALBUM_GAIN"] == FLAC(t2)["REPLAYGAIN_ALBUM_GAIN"]
 
 
@@ -1639,7 +1639,211 @@ def test_native_existing_tags_preserved_over_non_native_online_lookup(tmp_path: 
     assert FLAC(partial_out)["ARTIST"] == ["Kenshi Yonezu"]
 
 
+def test_single_folder_never_splits_and_multi_artist_uses_various_artist(tmp_path: Path) -> None:
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
 
+    # 1) Single folder with DIFFERENT explicit ALBUMARTIST, ALBUM, and DATE tags
+    #    -> MUST stay in ONE folder under "Various Artist" (never split!)
+    _make_real_flac(
+        inbox / "drama_ost" / "01.flac",
+        {
+            "albumartist": "Singer One",
+            "artist": "Singer One",
+            "album": "Drama OST",
+            "date": "2023-05-01",
+            "tracknumber": "1",
+            "title": "Opening",
+        },
+        amplitude=0.7,
+    )
+    _make_real_flac(
+        inbox / "drama_ost" / "02.flac",
+        {
+            "albumartist": "Singer Two",
+            "artist": "Singer Two",
+            "album": "Drama OST",
+            "date": "2023-05-01",
+            "tracknumber": "2",
+            "title": "Theme",
+        },
+        amplitude=0.3,
+    )
+    _make_real_flac(
+        inbox / "drama_ost" / "03.flac",
+        {
+            "albumartist": "Singer Three",
+            "artist": "Singer Three",
+            "album": "Drama OST Part.2",
+            "date": "2023-05-15",
+            "tracknumber": "3",
+            "title": "Ending",
+        },
+        amplitude=0.5,
+    )
 
+    # 2) Mix / playlist folder where every track has a different artist, album, and year
+    #    -> MUST stay in ONE folder: Various Artist / Drive Mix [16Bit-44.1kHz]
+    _make_real_flac(
+        inbox / "Drive Mix" / "01.flac",
+        {
+            "albumartist": "Artist Alpha",
+            "artist": "Artist Alpha",
+            "album": "Alpha Album",
+            "date": "2019-01-10",
+            "tracknumber": "1",
+            "title": "Track Alpha",
+        },
+    )
+    _make_real_flac(
+        inbox / "Drive Mix" / "02.flac",
+        {
+            "albumartist": "Artist Beta",
+            "artist": "Artist Beta",
+            "album": "Beta Album",
+            "date": "2021-06-20",
+            "tracknumber": "2",
+            "title": "Track Beta",
+        },
+    )
+    _make_real_flac(
+        inbox / "Drive Mix" / "03.flac",
+        {
+            "albumartist": "Artist Gamma",
+            "artist": "Artist Gamma",
+            "album": "Gamma Album",
+            "date": "2024-09-05",
+            "tracknumber": "3",
+            "title": "Track Gamma",
+        },
+    )
 
+    # 3) Single-artist album with featuring guest -> MUST stay under single artist (NOT Various Artist!)
+    _make_real_flac(
+        inbox / "iu_palette" / "01.flac",
+        {
+            "albumartist": "아이유",
+            "artist": "아이유",
+            "album": "Palette",
+            "date": "2017-04-21",
+            "tracknumber": "1",
+            "title": "이 지금",
+        },
+    )
+    _make_real_flac(
+        inbox / "iu_palette" / "02.flac",
+        {
+            "albumartist": "아이유",
+            "artist": "아이유 feat. G-Dragon",
+            "album": "Palette",
+            "date": "2017-04-21",
+            "tracknumber": "2",
+            "title": "팔레트",
+        },
+    )
 
+    report = organize_library(inbox, library, _offline_cfg(mode="copy"))
+    assert not report.errors
+
+    # Verify exactly 3 output album folders total (1 per source folder -> zero splitting!)
+    va_root = library / "Various Artist"
+    assert sorted(p.name for p in library.iterdir()) == ["Various Artist", "아이유"]
+    assert sorted(p.name for p in va_root.iterdir()) == [
+        "Drive Mix [16Bit-44.1kHz]",
+        "[2023.05.01] Drama OST [16Bit-44.1kHz]",
+    ]
+
+    # Case 1 assertions
+    ost_dir = va_root / "[2023.05.01] Drama OST [16Bit-44.1kHz]"
+    o1, o2, o3 = ost_dir / "01. Opening.flac", ost_dir / "02. Theme.flac", ost_dir / "03. Ending.flac"
+    assert o1.is_file() and o2.is_file() and o3.is_file()
+    for p, expected_artist in [(o1, "Singer One"), (o2, "Singer Two"), (o3, "Singer Three")]:
+        a = FLAC(p)
+        assert a["ALBUMARTIST"] == ["Various Artist"]
+        assert a["ARTIST"] == [expected_artist]
+    assert FLAC(o1)["REPLAYGAIN_ALBUM_GAIN"] == FLAC(o2)["REPLAYGAIN_ALBUM_GAIN"] == FLAC(o3)["REPLAYGAIN_ALBUM_GAIN"]
+
+    # Case 2 assertions
+    mix_dir = va_root / "Drive Mix [16Bit-44.1kHz]"
+    assert (mix_dir / "01. Track Alpha.flac").is_file()
+    assert (mix_dir / "02. Track Beta.flac").is_file()
+    assert (mix_dir / "03. Track Gamma.flac").is_file()
+    assert FLAC(mix_dir / "01. Track Alpha.flac")["ALBUMARTIST"] == ["Various Artist"]
+    assert FLAC(mix_dir / "02. Track Beta.flac")["ARTIST"] == ["Artist Beta"]
+
+    # Case 3 assertions: single artist with feat. stays under 아이유
+    iu_dir = library / "아이유" / "[2017.04.21] Palette [16Bit-44.1kHz]"
+    assert (iu_dir / "01. 이 지금.flac").is_file()
+    assert (iu_dir / "02. 팔레트.flac").is_file()
+    assert FLAC(iu_dir / "02. 팔레트.flac")["ALBUMARTIST"] == ["아이유"]
+    assert FLAC(iu_dir / "02. 팔레트.flac")["ARTIST"] == ["아이유 feat. G-Dragon"]
+
+    # 4) Multi-artist Japanese compilation: ALBUMARTIST stays "Various Artist" while track ARTIST becomes English
+    in_jp = tmp_path / "in_jp_va"
+    out_jp = tmp_path / "out_jp_va"
+    _make_real_flac(
+        in_jp / "jpop_best" / "01.flac",
+        {
+            "albumartist": "米津玄師",
+            "artist": "米津玄師",
+            "album": "J-POP BEST",
+            "date": "2022-01-01",
+            "tracknumber": "1",
+            "title": "Lemon",
+        },
+    )
+    _make_real_flac(
+        in_jp / "jpop_best" / "02.flac",
+        {
+            "albumartist": "宇多田ヒカル",
+            "artist": "宇多田ヒカル",
+            "album": "J-POP BEST",
+            "date": "2022-01-01",
+            "tracknumber": "2",
+            "title": "First Love",
+        },
+    )
+
+    def fake_jp_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        if "musicbrainz.org/ws/2/artist" in url:
+            if "%E7%B1%B3%E6%B4%A5" in url:
+                return {
+                    "artists": [
+                        {
+                            "id": "a1",
+                            "score": 100,
+                            "name": "米津玄師",
+                            "country": "JP",
+                            "aliases": [{"name": "Kenshi Yonezu", "locale": "en", "primary": True}],
+                        }
+                    ]
+                }
+            if "%E5%AE%87%E5%A4%9A%E7%94%B0" in url:
+                return {
+                    "artists": [
+                        {
+                            "id": "a2",
+                            "score": 100,
+                            "name": "宇多田ヒカル",
+                            "country": "JP",
+                            "aliases": [{"name": "Hikaru Utada", "locale": "en", "primary": True}],
+                        }
+                    ]
+                }
+        return {}
+
+    cfg_jp = OrganizerConfig(mode="copy")
+    rep_jp = organize_library(
+        in_jp,
+        out_jp,
+        cfg_jp,
+        lookup_client=MetadataLookupClient(cfg_jp.lookup, http_get_json=fake_jp_http),
+    )
+    assert not rep_jp.errors
+    jp_dir = out_jp / "Various Artist" / "[2022.01.01] J-POP BEST [16Bit-44.1kHz]"
+    j1, j2 = jp_dir / "01. Lemon.flac", jp_dir / "02. First Love.flac"
+    assert j1.is_file() and j2.is_file()
+    assert FLAC(j1)["ALBUMARTIST"] == ["Various Artist"]
+    assert FLAC(j1)["ARTIST"] == ["Kenshi Yonezu"]
+    assert FLAC(j2)["ALBUMARTIST"] == ["Various Artist"]
+    assert FLAC(j2)["ARTIST"] == ["Hikaru Utada"]

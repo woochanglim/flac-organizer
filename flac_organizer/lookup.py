@@ -597,8 +597,8 @@ class MetadataLookupClient:
         if not aa and not ar:
             return out, "not_applicable", "no artist tags"
 
-        # Skip Various Artists compilations for ALBUMARTIST replacement
-        if aa and aa.lower() == "various artists":
+        # Skip Various Artist(s) compilations for ALBUMARTIST replacement
+        if aa and aa.lower() in ("various artist", "various artists"):
             # Still normalize track ARTIST if Japanese
             if ar and has_japanese_script(ar) and not has_hangul(ar):
                 res = self.resolve_artist_by_mbid(mb_ar_id) if mb_ar_id else self.resolve_artist_by_name(ar)
@@ -607,7 +607,7 @@ class MetadataLookupClient:
                     return out, "applied", f"VA track ARTIST={res.english_name!r}"
                 if res.is_japanese:
                     return out, "unresolved", res.detail
-            return out, "not_applicable", "Various Artists compilation"
+            return out, "not_applicable", "Various Artist compilation"
 
         # Fast path: already Kanji/JP ALBUMARTIST + Latin ARTIST -> compliant without network call
         if aa and ar and has_japanese_script(aa) and not has_hangul(aa) and is_latin_only(ar):

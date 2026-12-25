@@ -70,8 +70,8 @@ class TagConfig:
     discnumber_pad_width: int = 0
     # Populate ALBUMARTIST from ARTIST when missing (if album has a single artist)
     fill_missing_albumartist: bool = True
-    # Set ALBUMARTIST to this value when a folder has mixed artists and no ALBUMARTIST
-    various_artists_name: str = "Various Artists"
+    # Set ALBUMARTIST to this value when a folder has multiple artists
+    various_artists_name: str = "Various Artist"
     # Remove empty tag values
     remove_empty_tags: bool = True
     # Convert legacy TOTALTRACKS/TOTALDISCS into TRACKTOTAL/DISCTOTAL
@@ -121,7 +121,7 @@ class LookupConfig:
     normalize_japanese_artist: bool = True
     # Optional Discogs Personal Access Token (falls back to DISCOGS_TOKEN env var)
     discogs_token: str | None = None
-    user_agent: str = "flac-organizer/1.5.2 (https://github.com/woochanglim/flac-organizer)"
+    user_agent: str = "flac-organizer/1.6.0 (https://github.com/woochanglim/flac-organizer)"
     timeout_seconds: float = 10.0
     rate_limit_seconds: float = 1.1
     max_retries: int = 2
