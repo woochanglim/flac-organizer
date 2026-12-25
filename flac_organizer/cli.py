@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 from pathlib import Path
 import sys
 
@@ -16,9 +17,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="flac-organize",
         description=(
-            "Offline FLAC library organizer: normalize Vorbis tags, format "
+            "Offline FLAC library organizer: normalize Vorbis tags, auto-lookup missing tags via "
+            "MusicBrainz/Discogs (Japanese script & Kanji/English artist rules), format "
             "'Artist/[YYYY.mm.dd] Album/01. Title.flac' (101./201. for multi-disc), "
-            "and apply Track/Album ReplayGain."
+            "and apply Track/Album ReplayGain (including ReplayGain-only fallback)."
         ),
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
@@ -65,6 +67,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Do not copy/move sidecar files (.lrc, cover images, .cue, .log).",
     )
+    parser.add_argument(
+        "--ignore-dir",
+        action="append",
+        default=None,
+        help="Additional directory name to exclude (can be repeated; #recycle and @eaDir are excluded by default).",
+    )
 
     # Tag options
     tag_group = parser.add_argument_group("tag options")
@@ -85,6 +93,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="Do not auto-populate missing ALBUMARTIST tags.",
     )
 
+    # Online lookup & Japanese artist options
+    lookup_group = parser.add_argument_group("online lookup & Japanese artist options")
+    lookup_group.add_argument(
+        "--no-online-lookup",
+        action="store_true",
+        help="Disable MusicBrainz/Discogs online lookup and Japanese artist resolution.",
+    )
+    lookup_group.add_argument(
+        "--providers",
+        default=None,
+        help="Comma-separated lookup provider order (default: musicbrainz,discogs).",
+    )
+    lookup_group.add_argument(
+        "--discogs-token",
+        default=None,
+        help="Discogs Personal Access Token (or set DISCOGS_TOKEN env var).",
+    )
+    lookup_group.add_argument(
+        "--no-jp-artist-rule",
+        action="store_true",
+        help="Disable Japanese artist rule (ALBUMARTIST=Kanji/JP, ARTIST=English).",
+    )
+
     # Naming options
     naming_group = parser.add_argument_group("naming options")
     naming_group.add_argument(
@@ -101,7 +132,7 @@ def build_parser() -> argparse.ArgumentParser:
     naming_group.add_argument(
         "--allow-unknown",
         action="store_true",
-        help="Use 'Unknown Artist' / 'Unknown Album' fallback instead of skipping incomplete tags.",
+        help="Use 'Unknown Artist' / 'Unknown Album' fallback instead of ReplayGain-only fallback.",
     )
 
     # ReplayGain options
@@ -110,6 +141,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--no-replaygain",
         action="store_true",
         help="Skip ReplayGain calculation.",
+    )
+    rg_group.add_argument(
+        "--no-rg-only-fallback",
+        action="store_true",
+        help="Skip tracks with unresolved tags instead of applying ReplayGain only.",
     )
     rg_group.add_argument(
         "--rg-backend",
@@ -139,13 +175,19 @@ def build_parser() -> argparse.ArgumentParser:
         help="Restore file modification time after writing ReplayGain tags.",
     )
 
-    # Reporting options
-    out_group = parser.add_argument_group("output options")
+    # Reporting & logging options
+    out_group = parser.add_argument_group("output & logging options")
     out_group.add_argument(
         "-v",
         "--verbose",
         action="store_true",
-        help="Show per-file path changes and tag diffs.",
+        help="Show per-file path changes, online lookup details, JP artist status, and tag diffs.",
+    )
+    out_group.add_argument(
+        "--log-file",
+        type=Path,
+        default=None,
+        help="Write detailed execution log to the given file path.",
     )
     out_group.add_argument(
         "--report",
@@ -157,26 +199,68 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _configure_logging(log_file: Path | None, verbose: bool) -> list[logging.Handler]:
+    root_logger = logging.getLogger("flac_organizer")
+    root_logger.setLevel(logging.DEBUG)
+    # Remove any prior handlers (important when cli.main is called multiple times in tests)
+    for h in list(root_logger.handlers):
+        root_logger.removeHandler(h)
+        h.close()
+
+    created: list[logging.Handler] = []
+    formatter = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")
+
+    if log_file is not None:
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        fh = logging.FileHandler(log_file, encoding="utf-8")
+        fh.setLevel(logging.DEBUG if verbose else logging.INFO)
+        fh.setFormatter(formatter)
+        root_logger.addHandler(fh)
+        created.append(fh)
+    else:
+        # Avoid leaking unconfigured warning logs to stderr if no file handler
+        root_logger.addHandler(logging.NullHandler())
+
+    return created
+
+
 def _print_report(report: OrganizeReport, verbose: bool) -> None:
     banner = "[DRY-RUN] " if report.dry_run else ""
     print(f"{banner}FLAC Organize Summary ({report.mode} mode)")
     print(f"  Input : {report.input_dir}")
     print(f"  Output: {report.output_dir}")
 
+    if report.ignored_dirs:
+        print(f"  Ignored system dirs ({len(report.ignored_dirs)}):")
+        for d in report.ignored_dirs:
+            print(f"    - {d}")
+
     if verbose or report.dry_run:
         for t in report.tracks:
             if t.status == "unchanged" and not verbose:
                 continue
             arrow = f" -> {t.destination}" if t.destination and t.destination != t.source else ""
-            print(f"  [{t.status.upper():9s}] {t.source}{arrow} ({t.message})")
+            meta_badges = (
+                f"level={t.action_level}, tag_src={t.tag_source}, "
+                f"jp_artist={t.jp_artist_status}, rg={t.replaygain_status}"
+            )
+            print(f"  [{t.action_level.upper():15s}] {t.source}{arrow}")
+            print(f"      STATUS: {t.status} ({t.message}) | {meta_badges}")
+            if t.lookup_detail:
+                print(f"      LOOKUP: {t.lookup_detail}")
+            if t.jp_artist_detail and t.jp_artist_status != "not_applicable":
+                print(f"      JP-ART: {t.jp_artist_detail}")
             if t.tag_diffs:
                 for diff in t.tag_diffs:
-                    print(f"      TAG {diff.key}: {diff.before} -> {diff.after}")
+                    print(f"      TAG   : {diff.key}: {diff.before} -> {diff.after}")
 
         for sc in report.sidecars:
             if sc.status == "skipped" and not verbose:
                 continue
-            print(f"  [SIDECAR  ] ({sc.kind}) {sc.source} -> {sc.destination} ({sc.status}: {sc.message})")
+            print(
+                f"  [SIDECAR        ] ({sc.kind}) {sc.source} -> {sc.destination} "
+                f"({sc.status}: {sc.message})"
+            )
 
         for rg in report.replaygain:
             print(
@@ -184,28 +268,38 @@ def _print_report(report: OrganizeReport, verbose: bool) -> None:
                 f"({rg.track_count} tracks, {rg.backend}: {rg.message})"
             )
 
-    done_cnt = sum(1 for t in report.tracks if t.status in ("done", "planned"))
-    unchanged_cnt = sum(1 for t in report.tracks if t.status == "unchanged")
-    skipped_cnt = sum(1 for t in report.tracks if t.status == "skipped")
-    error_cnt = sum(1 for t in report.tracks if t.status == "error")
+    c = report.summary_counts()
     rg_applied = sum(1 for r in report.replaygain if r.status in ("applied", "would_apply"))
     rg_skipped = sum(1 for r in report.replaygain if r.status == "skipped")
 
-    print("-" * 60)
+    print("-" * 68)
     print(
-        f"  Tracks     : total={len(report.tracks)}, processed={done_cnt}, "
-        f"unchanged={unchanged_cnt}, skipped={skipped_cnt}, errors={error_cnt}"
+        f"  Tracks          : total={c['tracks_total']} | full={c['action_full']} | "
+        f"rg_only={c['action_replaygain_only']} | tag+path={c['action_tag_and_path_only']} | "
+        f"unchanged={c['action_unchanged']} | skipped={c['tracks_skipped']} | errors={c['tracks_error']}"
     )
     print(
-        f"  Sidecars   : total={len(report.sidecars)}, "
+        f"  Tag Sources     : existing={c['tag_source_existing']} | "
+        f"musicbrainz={c['tag_source_musicbrainz']} | discogs={c['tag_source_discogs']} | "
+        f"not_found={c['tag_source_not_found']}"
+    )
+    print(
+        f"  JP Artist Rule  : applied={c['jp_artist_applied']} | "
+        f"already_compliant={c['jp_artist_already_compliant']} | "
+        f"unresolved={c['jp_artist_unresolved']}"
+    )
+    print(
+        f"  Sidecars        : total={c['sidecars_total']}, "
         f"processed={sum(1 for s in report.sidecars if s.status in ('done', 'planned'))}"
     )
     print(
-        f"  ReplayGain : albums={len(report.replaygain)}, "
+        f"  ReplayGain      : albums={c['albums_replaygain']}, "
         f"applied={rg_applied}, skipped={rg_skipped}"
     )
+    if c["ignored_dirs"]:
+        print(f"  Ignored NAS dirs: {c['ignored_dirs']}")
     if report.removed_dirs:
-        print(f"  Pruned dirs: {len(report.removed_dirs)}")
+        print(f"  Pruned dirs     : {len(report.removed_dirs)}")
 
     if report.warnings:
         print("\nWarnings:")
@@ -225,7 +319,6 @@ def main(argv: list[str] | None = None) -> int:
     cfg = OrganizerConfig.from_toml(args.config) if args.config else OrganizerConfig()
 
     output_dir = args.output if args.output is not None else args.input
-    # If input == output and user didn't pass --mode, default to "move" so in-place restructuring works
     if args.mode is not None:
         cfg.mode = args.mode
     elif args.config is None and args.input.resolve() == output_dir.resolve():
@@ -237,6 +330,10 @@ def main(argv: list[str] | None = None) -> int:
         cfg.prune_empty_dirs = True
     if args.no_sidecars:
         cfg.include_sidecars = False
+    if args.ignore_dir:
+        for d in args.ignore_dir:
+            if d not in cfg.ignore_dirs:
+                cfg.ignore_dirs.append(d)
 
     if args.date_tag_style is not None:
         cfg.tags.date_tag_style = args.date_tag_style
@@ -244,6 +341,15 @@ def main(argv: list[str] | None = None) -> int:
         cfg.tags.prune_unknown_tags = True
     if args.no_fill_albumartist:
         cfg.tags.fill_missing_albumartist = False
+
+    if args.no_online_lookup:
+        cfg.lookup.enabled = False
+    if args.providers is not None:
+        cfg.lookup.providers = [p.strip().lower() for p in args.providers.split(",") if p.strip()]
+    if args.discogs_token is not None:
+        cfg.lookup.discogs_token = args.discogs_token
+    if args.no_jp_artist_rule:
+        cfg.lookup.normalize_japanese_artist = False
 
     if args.always_disc_prefix:
         cfg.naming.always_disc_prefix = True
@@ -254,6 +360,8 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.no_replaygain:
         cfg.replaygain.enabled = False
+    if args.no_rg_only_fallback:
+        cfg.replaygain.fallback_on_missing_tags = False
     if args.rg_backend is not None:
         cfg.replaygain.backend = args.rg_backend
     if args.force_rg:
@@ -265,13 +373,25 @@ def main(argv: list[str] | None = None) -> int:
     if args.preserve_mtime:
         cfg.replaygain.preserve_mtime = True
 
+    log_file = args.log_file or (Path(cfg.log_file) if cfg.log_file else None)
+    handlers = _configure_logging(log_file, verbose=args.verbose)
+
     try:
         report = organize_library(args.input, output_dir, cfg)
     except Exception as exc:
+        logging.getLogger("flac_organizer").exception("Fatal error: %s", exc)
         print(f"Error: {exc}", file=sys.stderr)
         return 2
+    finally:
+        root_logger = logging.getLogger("flac_organizer")
+        for h in handlers:
+            root_logger.removeHandler(h)
+            h.close()
 
     _print_report(report, verbose=args.verbose)
+
+    if log_file:
+        print(f"  Log file written to   : {log_file}")
 
     if args.report:
         args.report.parent.mkdir(parents=True, exist_ok=True)

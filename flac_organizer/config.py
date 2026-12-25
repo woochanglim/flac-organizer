@@ -44,6 +44,16 @@ DEFAULT_KEEP_TAGS: tuple[str, ...] = (
     "REPLAYGAIN_REFERENCE_LOUDNESS",
 )
 
+# Synology DSM / NAS system directories excluded automatically during scanning & pruning
+DEFAULT_IGNORE_DIRS: tuple[str, ...] = (
+    "#recycle",
+    "@eaDir",
+    "#snapshot",
+    "@tmp",
+    "@SynoResource",
+    ".Trash-1000",
+)
+
 
 @dataclass
 class TagConfig:
@@ -79,11 +89,32 @@ class NamingConfig:
     # Multi-disc tracks: 101. Title.flac, 201. Title.flac
     date_separator: str = "."
     always_disc_prefix: bool = False
-    # If True, fall back to "Unknown Artist" / "Unknown Album" instead of skipping
+    # If True, fall back to "Unknown Artist" / "Unknown Album" instead of ReplayGain-only fallback
     allow_unknown_metadata: bool = False
     # Replacement strategy for illegal path chars: "fullwidth" or "underscore"
     sanitize_style: str = "fullwidth"
     max_component_bytes: int = 240
+
+
+@dataclass
+class LookupConfig:
+    """Online metadata lookup (MusicBrainz / Discogs) and Japanese artist naming rules."""
+
+    # Enable online lookup when core tags are missing (and Japanese artist resolution)
+    enabled: bool = True
+    # Ordered list of metadata providers: "musicbrainz", "discogs"
+    providers: list[str] = field(default_factory=lambda: ["musicbrainz", "discogs"])
+    # Prefer native Japanese script (Kanji/Kana) over English/romanized titles for JP releases
+    prefer_japanese_script: bool = True
+    # For Japanese artists: set ALBUMARTIST to Kanji/Japanese native name, ARTIST to English
+    normalize_japanese_artist: bool = True
+    # Optional Discogs Personal Access Token (falls back to DISCOGS_TOKEN env var)
+    discogs_token: str | None = None
+    user_agent: str = "flac-organizer/1.1.0 (https://github.com/woochanglim/flac-organizer)"
+    timeout_seconds: float = 10.0
+    rate_limit_seconds: float = 1.1
+    max_retries: int = 2
+    min_match_score: float = 0.65
 
 
 @dataclass
@@ -103,6 +134,8 @@ class ReplayGainConfig:
     clip_mode: str = "p"
     # Preserve file mtime when writing ReplayGain tags
     preserve_mtime: bool = False
+    # If True, apply ReplayGain only when metadata cannot be resolved from tags or online lookup
+    fallback_on_missing_tags: bool = True
 
 
 @dataclass
@@ -113,8 +146,13 @@ class OrganizerConfig:
     dry_run: bool = False
     prune_empty_dirs: bool = False
     include_sidecars: bool = True
+    ignore_dirs: list[str] = field(default_factory=lambda: list(DEFAULT_IGNORE_DIRS))
+    # Subdirectory under output_dir for ReplayGain-only untagged files in copy mode
+    untagged_subdir: str = "_untagged"
+    log_file: str | None = None
     tags: TagConfig = field(default_factory=TagConfig)
     naming: NamingConfig = field(default_factory=NamingConfig)
+    lookup: LookupConfig = field(default_factory=LookupConfig)
     replaygain: ReplayGainConfig = field(default_factory=ReplayGainConfig)
 
     @classmethod
@@ -133,9 +171,16 @@ class OrganizerConfig:
             cfg.prune_empty_dirs = bool(general["prune_empty_dirs"])
         if "include_sidecars" in general:
             cfg.include_sidecars = bool(general["include_sidecars"])
+        if "ignore_dirs" in general:
+            cfg.ignore_dirs = [str(x) for x in general["ignore_dirs"]]
+        if "untagged_subdir" in general:
+            cfg.untagged_subdir = str(general["untagged_subdir"])
+        if "log_file" in general:
+            cfg.log_file = str(general["log_file"]) if general["log_file"] else None
 
         _apply_section(cfg.tags, raw.get("tags", {}))
         _apply_section(cfg.naming, raw.get("naming", {}))
+        _apply_section(cfg.lookup, raw.get("lookup", {}))
         _apply_section(cfg.replaygain, raw.get("replaygain", {}))
         cfg.validate()
         return cfg
@@ -152,6 +197,13 @@ class OrganizerConfig:
                 f"Invalid naming.sanitize_style: {self.naming.sanitize_style!r} "
                 "(expected 'fullwidth' or 'underscore')"
             )
+        for p in self.lookup.providers:
+            if p not in ("musicbrainz", "discogs"):
+                raise ValueError(
+                    f"Invalid lookup.providers entry: {p!r} (expected 'musicbrainz' or 'discogs')"
+                )
+        if not (0.0 <= self.lookup.min_match_score <= 1.0):
+            raise ValueError("lookup.min_match_score must be between 0.0 and 1.0")
         if self.replaygain.backend not in ("auto", "rsgain", "metaflac"):
             raise ValueError(
                 f"Invalid replaygain.backend: {self.replaygain.backend!r} "

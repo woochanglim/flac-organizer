@@ -1,14 +1,20 @@
-# flac-organizer 설정 파일 예시
-# 사용법: flac-organize -i /music/inbox -o /music/library -c config.toml --dry-run
+# flac-organizer 설정 파일 예시 (Synology NAS / Linux 공용)
+# 사용법: flac-organize -i /music/inbox -o /music/library -c config.toml --dry-run -v
 
 [general]
 # "copy" (원본 유지하며 정리본 생성) 또는 "move" (파일 이동/제자리 정리)
 mode = "copy"
 dry_run = false
-# mode = "move" 일 때 비어버린 원본 하위 폴더 삭제 여부
+# mode = "move" 일 때 비어버린 원본 하위 폴더 삭제 여부 (제외 목록 폴더는 건드리지 않음)
 prune_empty_dirs = true
 # 가사(.lrc), 커버 이미지(cover.jpg 등), .cue/.log 동반 이동/복사
 include_sidecars = true
+# Synology DSM / NAS 시스템 폴더 자동 제외 (대소문자 무시, .Trash-* 자동 제외)
+ignore_dirs = ["#recycle", "@eaDir", "#snapshot", "@tmp", "@SynoResource", ".Trash-1000"]
+# copy 모드에서 태그를 찾지 못해 ReplayGain만 적용하는 파일을 복사해 둘 하위 폴더
+untagged_subdir = "_untagged"
+# 상세 실행 로그 파일 경로 (비워 두면 CLI --log-file 지정 시에만 파일 기록)
+# log_file = "/music/library/flac_organizer.log"
 
 [tags]
 # macOS/Linux/NAS 간 한글 자소 분리(NFD)를 NFC로 통일
@@ -30,9 +36,24 @@ various_artists_name = "Various Artists"
 remove_empty_tags = true
 # 레거시 TOTALTRACKS/TOTALDISCS -> TRACKTOTAL/DISCTOTAL 통일
 migrate_legacy_totals = true
-# true로 설정하면 아래 allowed_tags 외의 비표준 태그를 제거합니다 (기본값 false: 비파괴)
+# true로 설정하면 allowed_tags 외의 비표준 태그를 제거합니다 (기본값 false: 비파괴)
 prune_unknown_tags = false
-# allowed_tags = ["TITLE", "ARTIST", "ALBUMARTIST", "ALBUM", "DATE", "TRACKNUMBER", "TRACKTOTAL", "DISCNUMBER", "DISCTOTAL", "GENRE", "REPLAYGAIN_TRACK_GAIN", "REPLAYGAIN_TRACK_PEAK", "REPLAYGAIN_ALBUM_GAIN", "REPLAYGAIN_ALBUM_PEAK", "REPLAYGAIN_REFERENCE_LOUDNESS"]
+
+[lookup]
+# 태그가 누락된 파일은 파일명·폴더명 기반으로 온라인 조회 활성화
+enabled = true
+# 조회 우선순위 (MusicBrainz는 무료/무인증, Discogs는 DISCOGS_TOKEN 환경변수 또는 아래 토큰 권장)
+providers = ["musicbrainz", "discogs"]
+# 일본 발매/일본어 곡은 영문/로마자 대신 일본어 원문(한자·가나) 릴리스를 우선 선택
+prefer_japanese_script = true
+# 일본인 아티스트 규칙: ALBUMARTIST = 한자/일본어 원문, ARTIST = 영문 표기
+normalize_japanese_artist = true
+# 선택: Discogs Personal Access Token (환경변수 DISCOGS_TOKEN으로도 전달 가능)
+# discogs_token = ""
+timeout_seconds = 10.0
+rate_limit_seconds = 1.1
+max_retries = 2
+min_match_score = 0.65
 
 [naming]
 # 폴더 포맷: Artist / [YYYY.mm.dd] Album / 01. Title.flac
@@ -40,11 +61,10 @@ prune_unknown_tags = false
 date_separator = "."
 # true로 설정하면 싱글 디스크도 101. Title.flac 형식을 강제합니다.
 always_disc_prefix = false
-# 필수 태그(ARTIST/ALBUM/TITLE/TRACKNUMBER) 누락 시 건너뛸지 여부 (false 권장)
+# 필수 태그 누락 시 Unknown으로 강제 이동하지 않고 ReplayGain만 반영하도록 false 유지 권장
 allow_unknown_metadata = false
 # 파일명 금지 문자(/ \ : * ? " < > |) 치환 방식: "fullwidth" (전각, 권장) 또는 "underscore" (_)
 sanitize_style = "fullwidth"
-# 파일명 최대 바이트 수 (UTF-8 기준, ext4/SMB 호환)
 max_component_bytes = 240
 
 [replaygain]
@@ -61,3 +81,5 @@ true_peak = true
 clip_mode = "p"
 # ReplayGain 기록 시 파일 수정 시각(mtime) 유지
 preserve_mtime = false
+# 태그를 끝내 찾지 못한 파일에도 파일명/태그는 건드리지 않고 ReplayGain만 반영
+fallback_on_missing_tags = true
