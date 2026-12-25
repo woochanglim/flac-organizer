@@ -1361,4 +1361,55 @@ def test_force_lookup_refreshes_existing_tags_and_preserves_on_miss(tmp_path: Pa
     assert any("force-lookup miss (kept existing tags)" in t.lookup_detail for t in report.tracks)
 
 
+def test_step_progress_percentage_reporting(tmp_path: Path) -> None:
+    import io
+
+    from flac_organizer.progress import ProgressReporter
+
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+
+    _make_real_flac(
+        inbox / "alb" / "01.flac",
+        {"artist": "Art", "album": "Alb", "date": "2024-01-01", "tracknumber": "1", "title": "One"},
+    )
+    _make_real_flac(
+        inbox / "alb" / "02.flac",
+        {"artist": "Art", "album": "Alb", "date": "2024-01-01", "tracknumber": "2", "title": "Two"},
+    )
+    (inbox / "alb" / "cover.jpg").write_bytes(b"IMG")
+
+    # 1) Non-TTY (Docker log style)
+    buf = io.StringIO()
+    prog = ProgressReporter(stream=buf, enabled=True, force_tty=False)
+    report = organize_library(inbox, library, _offline_cfg(mode="copy"), progress=prog)
+    assert not report.errors
+
+    out = buf.getvalue()
+    for step_num in range(1, 7):
+        assert f"[Step {step_num}/6]" in out
+    assert " 50.0% (1/2)" in out
+    assert "100.0% (2/2" in out
+    assert "100.0% (1/1" in out
+
+    # 2) TTY progress bar style uses carriage return
+    tty_buf = io.StringIO()
+    tty_prog = ProgressReporter(stream=tty_buf, enabled=True, force_tty=True)
+    tty_prog.start_step(1, 6, "테스트", 2)
+    tty_prog.update(1, "a.flac")
+    tty_prog.update(2, "b.flac")
+    tty_prog.finish_step()
+    assert "\r[Step 1/6]" in tty_buf.getvalue()
+    assert "100.0% (2/2" in tty_buf.getvalue()
+
+    # 3) Disabled progress emits nothing
+    silent_buf = io.StringIO()
+    silent_prog = ProgressReporter(stream=silent_buf, enabled=False)
+    silent_prog.start_step(1, 6, "테스트", 2)
+    silent_prog.update(1)
+    silent_prog.finish_step()
+    assert silent_buf.getvalue() == ""
+
+
+
 

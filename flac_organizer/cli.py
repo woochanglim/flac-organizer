@@ -11,6 +11,7 @@ import sys
 from . import __version__
 from .config import OrganizerConfig
 from .organizer import OrganizeReport, organize_library
+from .progress import ProgressReporter
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -202,6 +203,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--verbose",
         action="store_true",
         help="Show per-file path changes, online lookup details, JP artist status, and tag diffs.",
+    )
+    out_group.add_argument(
+        "--no-progress",
+        action="store_true",
+        help="Disable per-step percentage progress display.",
     )
     out_group.add_argument(
         "--log-file",
@@ -406,9 +412,10 @@ def main(argv: list[str] | None = None) -> int:
 
     log_file = args.log_file or (Path(cfg.log_file) if cfg.log_file else None)
     handlers = _configure_logging(log_file, verbose=args.verbose)
+    progress = ProgressReporter(stream=sys.stderr, enabled=not args.no_progress)
 
     try:
-        report = organize_library(args.input, output_dir, cfg)
+        report = organize_library(args.input, output_dir, cfg, progress=progress)
     except Exception as exc:
         logging.getLogger("flac_organizer").exception("Fatal error: %s", exc)
         print(f"Error: {exc}", file=sys.stderr)

@@ -27,6 +27,7 @@ from .naming import (
     format_album_folder,
     sanitize_component,
 )
+from .progress import ProgressReporter
 from .replaygain import ReplayGainResult, apply_album_replaygain, resolve_backend
 from .tags import ParsedDate, TagDiff, clean_string, extract_first, normalize_tags
 
@@ -464,6 +465,7 @@ def organize_library(
     output_dir: Path,
     cfg: OrganizerConfig,
     lookup_client: MetadataLookupClient | None = None,
+    progress: ProgressReporter | None = None,
 ) -> OrganizeReport:
     """Scan, resolve missing tags online, normalize tags, organize paths with quality badges, sidecars, and ReplayGain."""
     cfg.validate()
@@ -472,6 +474,9 @@ def organize_library(
 
     if not input_dir.is_dir():
         raise FileNotFoundError(f"Input directory does not exist: {input_dir}")
+
+    prog = progress if progress is not None else ProgressReporter(enabled=False)
+    total_steps = 6
 
     report = OrganizeReport(
         input_dir=input_dir,
@@ -489,12 +494,13 @@ def organize_library(
         client = lookup_client or MetadataLookupClient(cfg.lookup)
 
     logger.info(
-        "Starting flac-organizer: input=%s output=%s mode=%s dry_run=%s lookup=%s rg=%s quality_suffix=%s",
+        "Starting flac-organizer: input=%s output=%s mode=%s dry_run=%s lookup=%s force_lookup=%s rg=%s quality_suffix=%s",
         input_dir,
         output_dir,
         cfg.mode,
         cfg.dry_run,
         ",".join(cfg.lookup.providers) if cfg.lookup.enabled else "disabled",
+        cfg.lookup.force_update,
         rg_backend or "disabled",
         cfg.naming.append_quality_suffix,
     )
@@ -503,8 +509,9 @@ def organize_library(
     audio_paths, ignored_dirs = _discover_audio_files(input_dir, cfg.ignore_dirs)
     report.ignored_dirs.extend(ignored_dirs)
 
+    prog.start_step(1, total_steps, "오디오 스캔 & 메타데이터 읽기", len(audio_paths))
     scanned: list[_ScannedTrack] = []
-    for src in audio_paths:
+    for idx, src in enumerate(audio_paths, start=1):
         try:
             spec, raw_tags = read_audio_info_and_tags(src)
         except Exception as exc:
@@ -525,6 +532,7 @@ def organize_library(
                     message=str(exc),
                 )
             )
+            prog.update(idx, src.name)
             continue
 
         upper = {k.upper(): v for k, v in raw_tags.items()}
@@ -541,6 +549,8 @@ def organize_library(
                 folder_disc_num=_extract_folder_disc_num(src, input_dir),
             )
         )
+        prog.update(idx, src.name)
+    prog.finish_step()
 
     # 2. Online metadata lookup (missing core tags only, or ALL files when force_update=True)
     if client is not None:
@@ -556,6 +566,11 @@ def organize_library(
                     lookup_disc_images.append(item)
                 else:
                     lookup_tracks_by_folder[item.source.parent].append(item)
+
+        lookup_total = sum(len(v) for v in lookup_tracks_by_folder.values()) + len(lookup_disc_images)
+        lookup_label = "온라인 태그 조회 (강제)" if cfg.lookup.force_update else "온라인 태그 조회"
+        prog.start_step(2, total_steps, lookup_label, lookup_total)
+        lookup_done = 0
 
         lookup_tag = "[LOOKUP FORCE]" if cfg.lookup.force_update else "[LOOKUP]"
         for folder, items in sorted(lookup_tracks_by_folder.items()):
@@ -608,6 +623,8 @@ def organize_library(
                         it.tag_source = "not_found"
                         it.lookup_detail = miss_detail
                         logger.warning("[LOOKUP MISS] %s -> %s", it.source, it.lookup_detail)
+                lookup_done += 1
+                prog.update(lookup_done, it.source.name)
 
         for it in lookup_disc_images:
             had_complete_tags = not _missing_core_tags(
@@ -647,6 +664,11 @@ def organize_library(
                     it.tag_source = "not_found"
                     it.lookup_detail = res.detail
                     logger.warning("[LOOKUP MISS] %s -> %s", it.source, it.lookup_detail)
+            lookup_done += 1
+            prog.update(lookup_done, it.source.name)
+        prog.finish_step()
+    else:
+        prog.start_step(2, total_steps, "온라인 태그 조회 (비활성)", 0)
 
     # 3. Infer compilation/shared ALBUMARTIST per source folder + album
     inferred_aa = _infer_group_albumartists(scanned, cfg)
@@ -655,10 +677,11 @@ def organize_library(
     # Group first by (release_root, artist_dir, base_album_dir_name) so mixed codecs/qualities
     # inside the same album release stay together and receive '<dominant> (v)', while distinct
     # release folders (e.g., CD rip vs Hi-Res rip) remain separated without collision.
+    prog.start_step(3, total_steps, "태그 정규화 & 아티스트 규칙", len(scanned))
     prepared_by_release_album: dict[tuple[Path, str, str], list[_PreparedTrack]] = defaultdict(list)
     rg_only_tracks: list[TrackPlan] = []
 
-    for item in scanned:
+    for norm_idx, item in enumerate(scanned, start=1):
         if (
             client is not None
             and cfg.lookup.normalize_japanese_artist
@@ -768,6 +791,7 @@ def organize_library(
                         message=reason,
                     )
                 )
+            prog.update(norm_idx, item.source.name)
             continue
 
         assert artist is not None and album is not None
@@ -797,6 +821,8 @@ def organize_library(
                 jp_artist_detail=item.jp_artist_detail,
             )
         )
+        prog.update(norm_idx, item.source.name)
+    prog.finish_step()
 
     # Compute majority quality/codec suffix (with '(v)' when mixed) per release album,
     # then merge by final target (artist_dir, album_dir_name) for multi-disc resolution.
@@ -910,10 +936,16 @@ def organize_library(
         _plan_sidecars(planned_tracks, report)
 
     # 8. Execute normal track file operations + tag writes
+    file_step_label = "파일 정리 & 태그 기록 (미리보기)" if cfg.dry_run else "파일 정리 & 태그 기록"
+    prog.start_step(4, total_steps, file_step_label, len(planned_tracks) + len(rg_only_tracks))
+    file_done = 0
+
     touched_albums: dict[Path, list[tuple[Path, TrackPlan]]] = defaultdict(list)
     for plan in planned_tracks:
         report.tracks.append(plan)
         if plan.status != "planned":
+            file_done += 1
+            prog.update(file_done, plan.source.name)
             continue
         assert plan.destination is not None and plan.album_dir is not None
 
@@ -927,6 +959,8 @@ def organize_library(
                 f"Skipped {plan.source} -> {plan.destination}: destination already exists"
             )
             logger.warning("[SKIP] %s -> %s: destination already exists", plan.source, plan.destination)
+            file_done += 1
+            prog.update(file_done, plan.source.name)
             continue
 
         needs_file_op = plan.source != plan.destination
@@ -937,6 +971,8 @@ def organize_library(
             plan.action_level = "unchanged"
             plan.message = "already normalized"
             touched_albums[plan.album_dir].append((plan.destination, plan))
+            file_done += 1
+            prog.update(file_done, plan.destination.name)
             continue
 
         if cfg.dry_run:
@@ -949,6 +985,8 @@ def organize_library(
             plan.action_level = "full" if cfg.replaygain.enabled else "tag_and_path_only"
             plan.message = ", ".join(actions)
             touched_albums[plan.album_dir].append((plan.source, plan))
+            file_done += 1
+            prog.update(file_done, plan.destination.name)
             continue
 
         try:
@@ -976,6 +1014,8 @@ def organize_library(
             plan.message = str(exc)
             report.errors.append(f"Failed processing {plan.source}: {exc}")
             logger.error("[ERROR] Failed processing %s: %s", plan.source, exc)
+        file_done += 1
+        prog.update(file_done, plan.destination.name if plan.destination else plan.source.name)
 
     # 9. Execute ReplayGain-only fallback file handling
     for plan in rg_only_tracks:
@@ -984,6 +1024,8 @@ def organize_library(
 
         if cfg.dry_run:
             touched_albums[plan.album_dir].append((plan.source, plan))
+            file_done += 1
+            prog.update(file_done, plan.source.name)
             continue
 
         try:
@@ -999,21 +1041,29 @@ def organize_library(
             plan.message = str(exc)
             report.errors.append(f"Failed ReplayGain-only preparation for {plan.source}: {exc}")
             logger.error("[ERROR] Failed ReplayGain-only prep for %s: %s", plan.source, exc)
+        file_done += 1
+        prog.update(file_done, plan.source.name)
+    prog.finish_step()
 
     # 10. Execute sidecar operations
-    for sc in report.sidecars:
+    prog.start_step(5, total_steps, "동반 파일(Sidecar) 정리", len(report.sidecars))
+    for sc_idx, sc in enumerate(report.sidecars, start=1):
         if sc.status != "planned":
+            prog.update(sc_idx, sc.source.name)
             continue
         if sc.source == sc.destination or _is_same_file(sc.source, sc.destination):
             sc.status = "skipped"
             sc.message = "already in place"
+            prog.update(sc_idx, sc.source.name)
             continue
         if sc.destination.exists():
             sc.status = "skipped"
             sc.message = "destination already exists"
+            prog.update(sc_idx, sc.source.name)
             continue
         if cfg.dry_run:
             sc.message = f"would {cfg.mode}"
+            prog.update(sc_idx, sc.destination.name)
             continue
         try:
             if cfg.mode == "copy":
@@ -1027,10 +1077,18 @@ def organize_library(
             sc.message = str(exc)
             report.errors.append(f"Failed sidecar {sc.source}: {exc}")
             logger.error("[ERROR] Failed sidecar %s: %s", sc.source, exc)
+        prog.update(sc_idx, sc.destination.name)
+    prog.finish_step()
 
     # 11. Apply ReplayGain per target album directory (including DISC1/DISC2 subfolders)
     if cfg.replaygain.enabled and rg_backend is not None:
-        for album_dir, entries in sorted(touched_albums.items()):
+        rg_label = (
+            f"ReplayGain 계산 ({rg_backend}, 미리보기)"
+            if cfg.dry_run
+            else f"ReplayGain 계산 ({rg_backend})"
+        )
+        prog.start_step(6, total_steps, rg_label, len(touched_albums))
+        for rg_idx, (album_dir, entries) in enumerate(sorted(touched_albums.items()), start=1):
             track_paths = [p for p, _ in entries]
             track_plans = [pl for _, pl in entries]
 
@@ -1067,7 +1125,10 @@ def organize_library(
                     rg_result.backend,
                     rg_result.message,
                 )
+            prog.update(rg_idx, album_dir.name)
+        prog.finish_step()
     else:
+        prog.start_step(6, total_steps, "ReplayGain 계산 (비활성)", 0)
         for plan in report.tracks:
             if plan.replaygain_status == "pending":
                 plan.replaygain_status = "disabled"
