@@ -238,7 +238,7 @@ class TrackHints:
 
 @dataclass
 class JapaneseArtistResolution:
-    """Result of resolving a Japanese artist into Kanji/native ALBUMARTIST and English ARTIST."""
+    """Result of resolving a Japanese (or Korean) artist from MusicBrainz."""
 
     is_japanese: bool
     kanji_name: str | None = None
@@ -246,6 +246,8 @@ class JapaneseArtistResolution:
     mbid: str | None = None
     status: str = "not_applicable"  # applied | already_compliant | not_applicable | unresolved
     detail: str = ""
+    is_korean: bool = False
+    korean_name: str | None = None
 
 
 @dataclass
@@ -289,11 +291,15 @@ def track_count_proximity_score(album_track_count: int, expected_track_count: in
 class FolderLookupState:
     """Whole-folder lookup state tracking the best cohesive album match across providers."""
 
+    folder_script: str | None = None  # "kr" | "jp" | None
     best_provider: str | None = None
     best_matched: dict[Path, TrackLookupResult] = field(default_factory=dict)
     best_album_track_count: int = 0
     best_proximity: float = 0.0
     best_has_jp: bool = False
+    best_has_kr: bool = False
+    best_has_kr_album_or_artist: bool = False
+    best_has_kana: bool = False
     best_has_native: bool = False
     best_avg_score: float = 0.0
     finalized: bool = False
@@ -669,22 +675,59 @@ def resolve_japanese_artist_from_mb(artist_obj: dict[str, Any]) -> JapaneseArtis
     aliases = artist_obj.get("aliases") or []
     sort_name = str(artist_obj.get("sort-name") or "").strip()
 
-    # Explicitly exclude Korean / Chinese non-Japanese artists
-    if country in ("KR", "CN", "TW", "HK") or has_hangul(name):
+    area_lower = area_name.lower()
+    ko_aliases = [
+        a for a in aliases if str(a.get("locale") or "").lower().startswith("ko") and a.get("name")
+    ]
+    is_jp_explicit = country == "JP" or "JP" in area_codes or area_lower == "japan"
+    is_kr = (
+        country == "KR"
+        or "KR" in area_codes
+        or "korea" in area_lower
+        or has_hangul(name)
+        or (bool(ko_aliases) and not is_jp_explicit)
+    )
+    if is_kr:
+        ko_name: str | None = name if has_hangul(name) else None
+        if not ko_name:
+            for a in ko_aliases:
+                aname = str(a["name"]).strip()
+                if a.get("primary") and has_hangul(aname):
+                    ko_name = aname
+                    break
+        if not ko_name:
+            for a in ko_aliases:
+                aname = str(a["name"]).strip()
+                if has_hangul(aname):
+                    ko_name = aname
+                    break
+        return JapaneseArtistResolution(
+            is_japanese=False,
+            is_korean=True,
+            korean_name=ko_name,
+            mbid=mbid,
+            status="not_applicable",
+            detail=f"Korean artist ({country or area_name or 'Hangul'})",
+        )
+
+    # Explicitly exclude Chinese / Taiwanese / Hong Kong non-Japanese artists
+    if (
+        country in ("CN", "TW", "HK")
+        or any(c in area_codes for c in ("CN", "TW", "HK"))
+        or any(w in area_lower for w in ("china", "taiwan", "hong kong"))
+    ):
         return JapaneseArtistResolution(
             is_japanese=False,
             mbid=mbid,
             status="not_applicable",
-            detail=f"non-Japanese artist ({country or 'Hangul'})",
+            detail=f"non-Japanese artist ({country or area_name})",
         )
 
     has_ja_alias = any(str(a.get("locale") or "").lower().startswith("ja") for a in aliases)
     is_jp = (
-        country == "JP"
-        or "JP" in area_codes
-        or area_name.lower() == "japan"
+        is_jp_explicit
         or has_kana(name)
-        or (has_ja_alias and not country)
+        or (has_ja_alias and not country and not area_codes)
     )
     if not is_jp:
         return JapaneseArtistResolution(
@@ -804,6 +847,15 @@ def _result_has_jp_original(res: TrackLookupResult) -> bool:
     return False
 
 
+def _result_has_kana(res: TrackLookupResult) -> bool:
+    """Return True if resolved tags contain Japanese Hiragana/Katakana."""
+    for key in ("ALBUM", "TITLE", "ALBUMARTIST", "ARTIST"):
+        val = extract_first(res.tags, key)
+        if val and has_kana(val):
+            return True
+    return False
+
+
 def _result_has_hangul(res: TrackLookupResult) -> bool:
     """Return True if resolved tags contain Korean Hangul."""
     for key in ("ALBUM", "TITLE", "ALBUMARTIST", "ARTIST"):
@@ -811,6 +863,38 @@ def _result_has_hangul(res: TrackLookupResult) -> bool:
         if val and has_hangul(val):
             return True
     return False
+
+
+def _result_has_hangul_album_or_artist(res: TrackLookupResult) -> bool:
+    """Return True if resolved ALBUM, ALBUMARTIST, or ARTIST contains Korean Hangul."""
+    for key in ("ALBUM", "ALBUMARTIST", "ARTIST"):
+        val = extract_first(res.tags, key)
+        if val and has_hangul(val):
+            return True
+    return False
+
+
+def _is_kpop_genre(genre: str | None) -> bool:
+    """Return True if a genre label indicates Korean music (e.g. 'K-Pop', 'Korean Pop')."""
+    if not genre:
+        return False
+    g = genre.strip().lower()
+    return "k-pop" in g or "kpop" in g or "korean" in g
+
+
+def detect_folder_script_hint(hints_list: list[TrackHints]) -> str | None:
+    """Detect the native script of a folder from its clean hints: 'kr', 'jp', or None."""
+    texts = [
+        x
+        for h in hints_list
+        for x in (h.albumartist, h.artist, h.album, h.title, *h.filename_segments)
+        if x
+    ]
+    if any(has_hangul(t) for t in texts):
+        return "kr"
+    if any(has_japanese_script(t) for t in texts):
+        return "jp"
+    return None
 
 
 class MetadataLookupClient:
@@ -1112,18 +1196,39 @@ class MetadataLookupClient:
         self,
         matched: dict[Path, TrackLookupResult],
         total_tracks: int,
-    ) -> tuple[int, float, int, float]:
-        """Rank a cohesive album match for a folder: (matched_count, track_count_proximity, native_flag, avg_score)."""
+        folder_script: str | None = None,
+    ) -> tuple[int, int, float, int, float]:
+        """Rank a cohesive album match for a folder.
+
+        Returns (clean_script_flag, matched_count, track_count_proximity, native_flag, avg_score).
+        For Korean folders or K-Pop releases, Japanese Kana results are strictly demoted below clean results.
+        """
         if not matched:
-            return (0, 0.0, 0, 0.0)
+            return (0, 0, 0.0, -1, 0.0)
         m_cnt = len(matched)
         alb_cnt = max((r.album_track_count for r in matched.values()), default=0)
         prox = track_count_proximity_score(alb_cnt, total_tracks)
         has_jp = any(_result_has_jp_original(r) for r in matched.values())
+        has_kana_res = any(_result_has_kana(r) for r in matched.values())
         has_kr = any(_result_has_hangul(r) for r in matched.values())
-        native_flag = 1 if (not self.cfg.prefer_japanese_script or has_jp or has_kr) else 0
+        has_kr_aa_alb = any(_result_has_hangul_album_or_artist(r) for r in matched.values())
+        has_kpop = any(_is_kpop_genre(extract_first(r.tags, "GENRE")) for r in matched.values())
         avg_score = sum(r.score for r in matched.values()) / m_cnt
-        return (m_cnt, round(prox, 4), native_flag, round(avg_score, 4))
+
+        if folder_script == "kr" or has_kpop:
+            clean_flag = 0 if has_kana_res else 1
+            if has_kana_res:
+                native_flag = -1
+            elif has_kr_aa_alb:
+                native_flag = 2
+            elif has_kr:
+                native_flag = 1
+            else:
+                native_flag = 0
+            return (clean_flag, m_cnt, round(prox, 4), native_flag, round(avg_score, 4))
+
+        native_flag = 1 if (not self.cfg.prefer_japanese_script or has_jp or has_kr) else 0
+        return (1, m_cnt, round(prox, 4), native_flag, round(avg_score, 4))
 
     def update_folder_lookup_state(
         self,
@@ -1136,9 +1241,8 @@ class MetadataLookupClient:
 
         Never splits tracks across providers piecemeal: the entire folder adopts the single
         cohesive album with the best combination of matched track count, closest total album
-        track count, native JP/KR script, and track title similarity.
-
-        Returns len(matched) if this provider produced a usable album match (for progress stats).
+        track count, native script (Korean Hangul for KR folders, Japanese original for JP folders),
+        and track title similarity.
         """
         if not matched:
             return 0
@@ -1146,9 +1250,18 @@ class MetadataLookupClient:
         m_cnt = len(matched)
         alb_cnt = max((r.album_track_count for r in matched.values()), default=0)
         prox = track_count_proximity_score(alb_cnt, total_tracks)
-        has_jp = any(_result_has_jp_original(r) for r in matched.values())
+        has_kana_res = any(_result_has_kana(r) for r in matched.values())
         has_kr = any(_result_has_hangul(r) for r in matched.values())
-        has_native = (not self.cfg.prefer_japanese_script) or has_jp or has_kr
+        has_kr_aa_alb = any(_result_has_hangul_album_or_artist(r) for r in matched.values())
+        has_kpop = any(_is_kpop_genre(extract_first(r.tags, "GENRE")) for r in matched.values())
+        is_kr_folder = state.folder_script == "kr" or has_kpop
+        has_jp = (not is_kr_folder) and any(_result_has_jp_original(r) for r in matched.values())
+        if is_kr_folder:
+            # For Korean folders, require Hangul in ALBUM/ARTIST/ALBUMARTIST (and no Japanese Kana)
+            # to consider native script fully satisfied so English-only iTunes KR results still check MB!
+            has_native = has_kr_aa_alb and not has_kana_res
+        else:
+            has_native = (not self.cfg.prefer_japanese_script) or has_jp or has_kr
         avg_score = sum(r.score for r in matched.values()) / m_cnt
 
         prev_provider = state.best_provider
@@ -1156,37 +1269,74 @@ class MetadataLookupClient:
 
         should_replace = False
         upgraded_jp = False
+        upgraded_kr = False
 
         if prev_provider is None:
             should_replace = True
+        elif is_kr_folder and has_kana_res and not state.best_has_kana:
+            # Never replace a clean Korean/English match with a Japanese-Kana localized release
+            should_replace = False
+        elif is_kr_folder and state.best_has_kana and not has_kana_res:
+            # Always replace a Japanese-Kana contaminated match with a clean non-Kana match
+            should_replace = True
+            upgraded_kr = prev_provider != provider
         elif m_cnt > prev_cnt:
             # More tracks matched cohesively from one album
             should_replace = True
         elif m_cnt == prev_cnt:
-            if self.cfg.prefer_japanese_script and has_jp and not state.best_has_jp:
-                # Upgrade from non-JP match to Japanese original release
-                should_replace = True
-                upgraded_jp = prev_provider != provider
-            elif prox > state.best_proximity + 0.05 and (has_native or not state.best_has_native):
-                # Significantly closer total album track count to folder track count
-                should_replace = True
-            elif (
-                abs(prox - state.best_proximity) <= 0.05
-                and avg_score > state.best_avg_score + 0.05
-                and (has_native or not state.best_has_native)
-            ):
-                should_replace = True
+            if is_kr_folder:
+                if has_kr_aa_alb and not state.best_has_kr_album_or_artist and not has_kana_res:
+                    # Upgrade English/partial-KR match (e.g. iTunes KR) to full Hangul album/artist (e.g. MB KR)
+                    should_replace = True
+                    upgraded_kr = prev_provider != provider
+                elif has_kr and not state.best_has_kr and not has_kana_res:
+                    should_replace = True
+                    upgraded_kr = prev_provider != provider
+                elif prox > state.best_proximity + 0.05 and (has_native or not state.best_has_native):
+                    should_replace = True
+                elif (
+                    abs(prox - state.best_proximity) <= 0.05
+                    and avg_score > state.best_avg_score + 0.05
+                    and (has_native or not state.best_has_native)
+                ):
+                    should_replace = True
+            else:
+                if (
+                    self.cfg.prefer_japanese_script
+                    and has_jp
+                    and not state.best_has_jp
+                    and not state.best_has_kr
+                ):
+                    # Upgrade from non-JP/non-KR match to Japanese original release
+                    should_replace = True
+                    upgraded_jp = prev_provider != provider
+                elif prox > state.best_proximity + 0.05 and (has_native or not state.best_has_native):
+                    # Significantly closer total album track count to folder track count
+                    should_replace = True
+                elif (
+                    abs(prox - state.best_proximity) <= 0.05
+                    and avg_score > state.best_avg_score + 0.05
+                    and (has_native or not state.best_has_native)
+                ):
+                    should_replace = True
 
         if should_replace:
             if upgraded_jp and prev_provider:
                 for res in matched.values():
                     if "[upgraded from" not in res.detail:
                         res.detail = f"{res.detail} [upgraded from {prev_provider} for JP original]"
+            elif upgraded_kr and prev_provider:
+                for res in matched.values():
+                    if "[upgraded from" not in res.detail:
+                        res.detail = f"{res.detail} [upgraded from {prev_provider} for KR Hangul]"
             state.best_provider = provider
             state.best_matched = dict(matched)
             state.best_album_track_count = alb_cnt
             state.best_proximity = prox
             state.best_has_jp = has_jp
+            state.best_has_kr = has_kr
+            state.best_has_kr_album_or_artist = has_kr_aa_alb
+            state.best_has_kana = has_kana_res
             state.best_has_native = has_native
             state.best_avg_score = avg_score
 
@@ -1219,7 +1369,8 @@ class MetadataLookupClient:
                     and res.provider != last_provider
                     and "[checked through" not in res.detail
                 ):
-                    res.detail = f"{res.detail} [checked through {last_provider}, no JP original found]"
+                    note = "no KR Hangul found" if state.folder_script == "kr" else "no JP original found"
+                    res.detail = f"{res.detail} [checked through {last_provider}, {note}]"
                 results[h.source] = res
             else:
                 prefix = "no disc image match" if is_disc_image else "no match"
@@ -1240,7 +1391,7 @@ class MetadataLookupClient:
         provider until a complete, close-track-count, native-script album is confirmed.
         """
         self.refine_folder_hints(folder_hints)
-        state = FolderLookupState()
+        state = FolderLookupState(folder_script=detect_folder_script_hint(folder_hints))
 
         for provider in self.cfg.providers:
             if state.finalized:
@@ -1259,7 +1410,7 @@ class MetadataLookupClient:
                 detail=f"no album hint for disc image (hints: {hint.summary()})",
             )
 
-        state = FolderLookupState()
+        state = FolderLookupState(folder_script=detect_folder_script_hint([hint]))
         for provider in self.cfg.providers:
             if state.finalized:
                 break
@@ -1423,14 +1574,12 @@ class MetadataLookupClient:
 
     def _ordered_itunes_countries(self, hints_list: list[TrackHints]) -> list[str]:
         countries = [c.upper() for c in self.cfg.itunes_countries if c.strip()] or ["JP", "KR"]
-        any_hangul = any(
-            has_hangul(x)
-            for h in hints_list
-            for x in (h.albumartist, h.artist, h.album, h.title, *h.filename_segments)
-            if x
-        )
-        if any_hangul and "KR" in countries:
-            return ["KR", *[c for c in countries if c != "KR"]]
+        folder_script = detect_folder_script_hint(hints_list)
+        if folder_script == "kr" and "KR" in countries:
+            # Never query the JP storefront for Korean Hangul folders (prevents JP katakana localizations)
+            return ["KR"]
+        if folder_script == "jp" and "JP" in countries:
+            return ["JP"]
         return countries
 
     def _itunes_lookup_us_artist_name(self, artist_id: str) -> str | None:
@@ -1539,10 +1688,16 @@ class MetadataLookupClient:
         for item in results:
             col_name = _strip_itunes_suffix(str(item.get("collectionName") or ""))
             art_name = str(item.get("artistName") or "")
+            genre = str(item.get("primaryGenreName") or "")
+            is_kpop = _is_kpop_genre(genre)
             alb_sim = _similarity(album, col_name)
             art_sim = _similarity(artist, art_name) if artist else 0.7
-            # Allow matching romanized/English artist against JP native artist via strong album title match
-            if artist and has_japanese_script(art_name) and not has_japanese_script(artist):
+            # Allow matching romanized/English artist against JP/KR native artist (or Hangul artist against EN on KR)
+            if artist and (
+                (has_japanese_script(art_name) and not has_japanese_script(artist))
+                or (has_hangul(art_name) and not has_hangul(artist))
+                or (country == "KR" and has_hangul(artist) and is_latin_only(art_name))
+            ):
                 base_sim = alb_sim * 0.85 + max(art_sim, 0.5) * 0.15
             else:
                 base_sim = alb_sim * 0.7 + art_sim * 0.3
@@ -1554,8 +1709,19 @@ class MetadataLookupClient:
             prox = track_count_proximity_score(tc, expected_track_count) if expected_track_count > 0 else 0.5
             # Weight total track-count proximity FIRST alongside album/artist similarity
             total = (prox * 0.55 + base_sim * 0.45) if expected_track_count > 0 else base_sim
-            if self.cfg.prefer_japanese_script and country == "JP":
-                if has_japanese_script(col_name) or has_japanese_script(art_name):
+            if country == "KR":
+                if has_hangul(col_name) or has_hangul(art_name):
+                    total += 0.22
+                if has_kana(col_name) or has_kana(art_name):
+                    total -= 0.25
+            elif country == "JP":
+                if is_kpop:
+                    # Never prefer Japanese katakana localization for a K-Pop release
+                    if has_kana(col_name) or has_kana(art_name):
+                        total -= 0.20
+                elif self.cfg.prefer_japanese_script and (
+                    has_japanese_script(col_name) or has_japanese_script(art_name)
+                ):
                     total += 0.18
             if date_hint and str(item.get("releaseDate") or "").startswith(date_hint[:4]):
                 total += 0.08
@@ -1606,6 +1772,7 @@ class MetadataLookupClient:
         on_track_progress: Callable[[Path, str], None] | None = None,
     ) -> dict[Path, TrackLookupResult]:
         """Match the entire folder against the closest-track-count iTunes album (no piecemeal track splitting)."""
+        folder_script = detect_folder_script_hint(hints_list)
         countries = self._ordered_itunes_countries(hints_list)
         album_hint = next((h.album for h in hints_list if h.album), None)
         artist_hint = next(
@@ -1615,21 +1782,26 @@ class MetadataLookupClient:
         total_tracks = len(hints_list)
 
         best_matched: dict[Path, TrackLookupResult] = {}
-        best_rank = (0, 0.0, 0, 0.0)
+        best_rank = (0, 0, 0.0, -1, 0.0)
 
         def _consider(cand_matched: dict[Path, TrackLookupResult]) -> bool:
             nonlocal best_matched, best_rank
             if not cand_matched:
                 return False
-            rank = self._album_match_rank(cand_matched, total_tracks)
+            rank = self._album_match_rank(cand_matched, total_tracks, folder_script=folder_script)
             if rank > best_rank:
                 best_matched = cand_matched
                 best_rank = rank
-            # Stop early when we have a complete, native-script, exact-or-±1 track-count album!
+            # Stop early when we have a complete, clean, native-script, exact-or-±1 track-count album!
             alb_cnt = max((r.album_track_count for r in best_matched.values()), default=0)
+            is_kpop_res = any(
+                _is_kpop_genre(extract_first(r.tags, "GENRE")) for r in best_matched.values()
+            )
+            native_ok = (best_rank[3] >= 2) if (folder_script == "kr" or is_kpop_res) else (best_rank[3] >= 1)
             return (
-                len(best_matched) == total_tracks
-                and best_rank[2] == 1
+                best_rank[0] == 1
+                and len(best_matched) == total_tracks
+                and native_ok
                 and (alb_cnt == 0 or abs(alb_cnt - total_tracks) <= 1)
             )
 
@@ -1688,6 +1860,7 @@ class MetadataLookupClient:
         total_folder_tracks: int,
     ) -> dict[Path, TrackLookupResult]:
         """Discover candidate iTunes albums from filename track titles and rank by closest total track count."""
+        folder_script = detect_folder_script_hint(folder_hints)
         titled = [h for h in folder_hints if h.candidate_titles()]
         if not titled:
             return {}
@@ -1697,7 +1870,7 @@ class MetadataLookupClient:
             return {}
 
         best_matched: dict[Path, TrackLookupResult] = {}
-        best_rank = (0, 0.0, 0, 0.0)
+        best_rank = (0, 0, 0.0, -1, 0.0)
 
         for country in countries:
             lang = _ITUNES_LANG_MAP.get(country, "en_us")
@@ -1756,11 +1929,14 @@ class MetadataLookupClient:
                     folder_hints, album_obj, col_tracks, country, total_folder_tracks=total_folder_tracks
                 )
                 if len(matched) >= 2:
-                    rank = self._album_match_rank(matched, total_folder_tracks)
+                    rank = self._album_match_rank(
+                        matched, total_folder_tracks, folder_script=folder_script
+                    )
                     if rank > best_rank:
                         best_matched = matched
                         best_rank = rank
-            if len(best_matched) == total_folder_tracks and best_rank[2] == 1:
+            native_ok = (best_rank[3] >= 2) if folder_script == "kr" else (best_rank[3] >= 1)
+            if best_rank[0] == 1 and len(best_matched) == total_folder_tracks and native_ok:
                 break
 
         return best_matched
@@ -1996,6 +2172,7 @@ class MetadataLookupClient:
         on_track_progress: Callable[[Path, str], None] | None = None,
     ) -> dict[Path, TrackLookupResult]:
         """Match the entire folder against the closest-track-count MusicBrainz release (no piecemeal track splitting)."""
+        folder_script = detect_folder_script_hint(hints_list)
         total_tracks = len(hints_list)
         album_hint = next((h.album for h in hints_list if h.album), None)
         artist_hint = next(
@@ -2004,20 +2181,22 @@ class MetadataLookupClient:
         date_hint = next((h.date for h in hints_list if h.date), None)
 
         best_matched: dict[Path, TrackLookupResult] = {}
-        best_rank = (0, 0.0, 0, 0.0)
+        best_rank = (0, 0, 0.0, -1, 0.0)
 
         def _consider(cand_matched: dict[Path, TrackLookupResult]) -> bool:
             nonlocal best_matched, best_rank
             if not cand_matched:
                 return False
-            rank = self._album_match_rank(cand_matched, total_tracks)
+            rank = self._album_match_rank(cand_matched, total_tracks, folder_script=folder_script)
             if rank > best_rank:
                 best_matched = cand_matched
                 best_rank = rank
             alb_cnt = max((r.album_track_count for r in best_matched.values()), default=0)
+            native_ok = (best_rank[3] >= 2) if folder_script == "kr" else (best_rank[3] >= 1)
             return (
-                len(best_matched) == total_tracks
-                and best_rank[2] == 1
+                best_rank[0] == 1
+                and len(best_matched) == total_tracks
+                and native_ok
                 and (alb_cnt == 0 or abs(alb_cnt - total_tracks) <= 1)
             )
 
@@ -2031,16 +2210,21 @@ class MetadataLookupClient:
                 date_hint=date_hint,
                 expected_track_count=total_tracks,
                 max_candidates=3,
+                folder_script=folder_script,
             )
             for release in candidates:
-                cand_matched = self._match_hints_to_mb_release(hints_list, release)
+                cand_matched = self._match_hints_to_mb_release(
+                    hints_list, release, folder_script=folder_script
+                )
                 if _consider(cand_matched):
                     done = True
                     break
 
         # 2. Whole-album discovery via filename/track titles when album search missed or was incomplete
-        if not done and (len(best_matched) < total_tracks or best_rank[1] < 0.7):
-            disc_matched = self._discover_mb_release_from_filenames(hints_list, total_tracks)
+        if not done and (len(best_matched) < total_tracks or best_rank[2] < 0.7):
+            disc_matched = self._discover_mb_release_from_filenames(
+                hints_list, total_tracks, folder_script=folder_script
+            )
             if _consider(disc_matched):
                 done = True
 
@@ -2063,6 +2247,7 @@ class MetadataLookupClient:
         date_hint: str | None,
         expected_track_count: int,
         max_candidates: int = 3,
+        folder_script: str | None = None,
     ) -> list[dict[str, Any]]:
         """Search MusicBrainz releases and return top candidates ranked by track-count proximity FIRST."""
         query_parts = [f'release:"{album}"']
@@ -2082,8 +2267,23 @@ class MetadataLookupClient:
         if not releases:
             return []
 
-        hint_has_jp = has_japanese_script(album) or (artist is not None and has_japanese_script(artist))
-        any_jp_candidate = any(
+        hint_has_kr = (
+            folder_script == "kr"
+            or has_hangul(album)
+            or (artist is not None and has_hangul(artist))
+        )
+        hint_has_jp = (not hint_has_kr) and (
+            folder_script == "jp"
+            or has_japanese_script(album)
+            or (artist is not None and has_japanese_script(artist))
+        )
+        any_kr_candidate = any(
+            str((r.get("text-representation") or {}).get("script") or "") == "Kore"
+            or str(r.get("country") or "").upper() == "KR"
+            or has_hangul(str(r.get("title") or ""))
+            for r in releases
+        )
+        any_jp_candidate = (not hint_has_kr) and any(
             str((r.get("text-representation") or {}).get("script") or "") == "Jpan"
             or str(r.get("country") or "").upper() == "JP"
             or has_japanese_script(str(r.get("title") or ""))
@@ -2112,7 +2312,25 @@ class MetadataLookupClient:
                 score = base
 
             bonus = 0.0
-            if self.cfg.prefer_japanese_script and (hint_has_jp or any_jp_candidate):
+            if hint_has_kr:
+                # Korean folder: strongly prefer KR / Hangul releases and penalize JP editions
+                if script == "Kore" or has_hangul(title) or has_hangul(ac_names):
+                    bonus += 25.0
+                if country == "KR":
+                    bonus += 15.0
+                if script == "Jpan" or has_kana(title) or has_kana(ac_names):
+                    bonus -= 35.0
+                if country == "JP":
+                    bonus -= 20.0
+            elif any_kr_candidate and not hint_has_jp:
+                # English/romanized hints with a Korean release available: prefer KR over JP localization
+                if script == "Kore" or has_hangul(title) or has_hangul(ac_names):
+                    bonus += 22.0
+                if country == "KR":
+                    bonus += 14.0
+                if country == "JP" or has_kana(title) or has_kana(ac_names):
+                    bonus -= 18.0
+            elif self.cfg.prefer_japanese_script and (hint_has_jp or any_jp_candidate):
                 if script == "Jpan" or has_japanese_script(title) or has_japanese_script(ac_names):
                     bonus += 20.0
                 if country == "JP":
@@ -2168,8 +2386,11 @@ class MetadataLookupClient:
         self,
         hints_list: list[TrackHints],
         total_folder_tracks: int,
+        folder_script: str | None = None,
     ) -> dict[Path, TrackLookupResult]:
         """Discover candidate MusicBrainz releases from filename/track titles, ranking by closest track count FIRST."""
+        if folder_script is None:
+            folder_script = detect_folder_script_hint(hints_list)
         seed = next((h for h in hints_list if h.candidate_titles()), None)
         if seed is None:
             return {}
@@ -2234,7 +2455,16 @@ class MetadataLookupClient:
                 sc = prox * 60.0 + max(raw_score, t_sim) * 30.0
                 if album_q and _similarity(album_q, rel_title) >= 0.6:
                     sc += 12.0
-                if self.cfg.prefer_japanese_script:
+                if folder_script == "kr":
+                    if has_hangul(rel_title):
+                        sc += 22.0
+                    if rel_country == "KR":
+                        sc += 15.0
+                    if has_kana(rel_title):
+                        sc -= 35.0
+                    if rel_country == "JP":
+                        sc -= 20.0
+                elif self.cfg.prefer_japanese_script:
                     if has_japanese_script(rel_title):
                         sc += 18.0
                     if rel_country == "JP":
@@ -2251,22 +2481,28 @@ class MetadataLookupClient:
         ]
 
         best_matched: dict[Path, TrackLookupResult] = {}
-        best_rank = (0, 0.0, 0, 0.0)
+        best_rank = (0, 0, 0.0, -1, 0.0)
         for rel_id in top_rel_ids:
             detail = self._fetch_mb_release_detail(rel_id)
             if detail is None:
                 continue
-            cand_matched = self._match_hints_to_mb_release(hints_list, detail)
+            cand_matched = self._match_hints_to_mb_release(
+                hints_list, detail, folder_script=folder_script
+            )
             if not cand_matched:
                 continue
-            rank = self._album_match_rank(cand_matched, total_folder_tracks)
+            rank = self._album_match_rank(
+                cand_matched, total_folder_tracks, folder_script=folder_script
+            )
             if rank > best_rank:
                 best_matched = cand_matched
                 best_rank = rank
             alb_cnt = max((r.album_track_count for r in best_matched.values()), default=0)
+            native_ok = (best_rank[3] >= 2) if folder_script == "kr" else (best_rank[3] >= 1)
             if (
-                len(best_matched) == total_folder_tracks
-                and best_rank[2] == 1
+                best_rank[0] == 1
+                and len(best_matched) == total_folder_tracks
+                and native_ok
                 and (alb_cnt == 0 or abs(alb_cnt - total_folder_tracks) <= 1)
             ):
                 break
@@ -2276,6 +2512,8 @@ class MetadataLookupClient:
     def _format_mb_artist_credit(
         self,
         artist_credit: list[dict[str, Any]],
+        *,
+        prefer_korean: bool = False,
     ) -> tuple[str | None, str | None, str, str]:
         """Resolve MusicBrainz artist-credit list into (albumartist, track_artist, jp_status, jp_detail)."""
         if not artist_credit:
@@ -2293,9 +2531,13 @@ class MetadataLookupClient:
             credit_name = str(entry.get("name") or artist_obj.get("name") or "").strip()
             mbid = artist_obj.get("id")
 
-            if self.cfg.normalize_japanese_artist and mbid:
+            if mbid and (self.cfg.normalize_japanese_artist or prefer_korean):
                 res = self.resolve_artist_by_mbid(str(mbid))
-                if res.is_japanese:
+                if prefer_korean and res.is_korean and res.korean_name and not has_hangul(credit_name):
+                    native_parts.append(res.korean_name + join)
+                    english_parts.append(res.korean_name + join)
+                    continue
+                if self.cfg.normalize_japanese_artist and res.is_japanese:
                     nat = res.kanji_name or credit_name
                     eng = res.english_name or credit_name
                     native_parts.append(nat + join)
@@ -2324,17 +2566,21 @@ class MetadataLookupClient:
         self,
         hints_list: list[TrackHints],
         release: dict[str, Any],
+        folder_script: str | None = None,
     ) -> dict[Path, TrackLookupResult]:
         media_list = release.get("media") or []
         if not media_list:
             return {}
 
+        prefer_korean = folder_script == "kr"
         disc_total = len(media_list)
         release_title = str(release.get("title") or "").strip()
         release_date = str(release.get("date") or "").strip()
         release_id = str(release.get("id") or "")
         rel_ac = release.get("artist-credit") or []
-        rel_aa, rel_ar_en, rel_jp_status, rel_jp_detail = self._format_mb_artist_credit(rel_ac)
+        rel_aa, rel_ar_en, rel_jp_status, rel_jp_detail = self._format_mb_artist_credit(
+            rel_ac, prefer_korean=prefer_korean
+        )
 
         # Flatten all release tracks
         flat_tracks: list[tuple[int, int, int, dict[str, Any]]] = []
@@ -2391,7 +2637,9 @@ class MetadataLookupClient:
             tr_title = str(tr.get("title") or recording.get("title") or "").strip()
 
             tr_ac = tr.get("artist-credit") or recording.get("artist-credit") or rel_ac
-            tr_aa, tr_ar_en, tr_jp_status, tr_jp_detail = self._format_mb_artist_credit(tr_ac)
+            tr_aa, tr_ar_en, tr_jp_status, tr_jp_detail = self._format_mb_artist_credit(
+                tr_ac, prefer_korean=prefer_korean
+            )
 
             tags: dict[str, list[str]] = {}
             if tr_title:
@@ -2437,6 +2685,7 @@ class MetadataLookupClient:
         title_cands = hint.candidate_titles()
         if not title_cands:
             return None
+        is_kr_hint = detect_folder_script_hint([hint]) == "kr"
         artist_q = hint.artist or hint.albumartist
         candidate_queries: list[list[str]] = []
         seen_q: set[str] = set()
@@ -2482,7 +2731,7 @@ class MetadataLookupClient:
 
         rec_title = str(best.get("title") or "").strip()
         rec_ac = best.get("artist-credit") or []
-        aa, ar_en, jp_st, jp_dt = self._format_mb_artist_credit(rec_ac)
+        aa, ar_en, jp_st, jp_dt = self._format_mb_artist_credit(rec_ac, prefer_korean=is_kr_hint)
 
         releases = best.get("releases") or []
         chosen_rel: dict[str, Any] | None = None
@@ -2492,12 +2741,23 @@ class MetadataLookupClient:
                 if rel_tc <= 0:
                     rel_tc = sum(int(m.get("track-count") or 0) for m in (r.get("media") or []))
                 s = track_count_proximity_score(rel_tc, 1) * 20.0
-                if self.cfg.prefer_japanese_script:
-                    if str(r.get("country") or "").upper() == "JP":
+                r_country = str(r.get("country") or "").upper()
+                r_title = str(r.get("title") or "")
+                if is_kr_hint:
+                    if r_country == "KR":
                         s += 20.0
-                    if has_japanese_script(str(r.get("title") or "")):
+                    if has_hangul(r_title):
                         s += 25.0
-                if hint.album and _similarity(hint.album, str(r.get("title") or "")) > 0.7:
+                    if r_country == "JP":
+                        s -= 20.0
+                    if has_kana(r_title):
+                        s -= 35.0
+                elif self.cfg.prefer_japanese_script:
+                    if r_country == "JP":
+                        s += 20.0
+                    if has_japanese_script(r_title):
+                        s += 25.0
+                if hint.album and _similarity(hint.album, r_title) > 0.7:
                     s += 30.0
                 return s
             chosen_rel = max(releases, key=_rel_rank)
@@ -2678,6 +2938,7 @@ class MetadataLookupClient:
         hints_list: list[TrackHints],
     ) -> dict[Path, TrackLookupResult]:
         """Match the entire folder against the closest-track-count Discogs release (comparing top candidates)."""
+        folder_script = detect_folder_script_hint(hints_list)
         total_tracks = len(hints_list)
         album_hint = next((h.album for h in hints_list if h.album), None)
         artist_hint = next((h.albumartist or h.artist for h in hints_list if (h.albumartist or h.artist)), None)
@@ -2737,7 +2998,16 @@ class MetadataLookupClient:
                     s -= 10.0
             elif total_tracks <= 2 and "single" in formats:
                 s += 6.0
-            if self.cfg.prefer_japanese_script:
+            if folder_script == "kr":
+                if "korea" in country:
+                    s += 20.0
+                if has_hangul(title):
+                    s += 25.0
+                if country == "japan":
+                    s -= 20.0
+                if has_kana(title):
+                    s -= 35.0
+            elif self.cfg.prefer_japanese_script:
                 if country == "japan":
                     s += 20.0
                 if has_japanese_script(title):
@@ -2746,7 +3016,7 @@ class MetadataLookupClient:
 
         ranked = sorted(results, key=_score_discogs, reverse=True)
         best_matched: dict[Path, TrackLookupResult] = {}
-        best_rank = (0, 0.0, 0, 0.0)
+        best_rank = (0, 0, 0.0, -1, 0.0)
         seen_ids: set[str] = set()
         fetched = 0
 
@@ -2768,14 +3038,18 @@ class MetadataLookupClient:
             if detail:
                 cand_matched = self._match_hints_to_discogs_release(hints_list, rel_key, detail)
                 if cand_matched:
-                    rank = self._album_match_rank(cand_matched, total_tracks)
+                    rank = self._album_match_rank(
+                        cand_matched, total_tracks, folder_script=folder_script
+                    )
                     if rank > best_rank:
                         best_matched = cand_matched
                         best_rank = rank
                     alb_cnt = max((r.album_track_count for r in best_matched.values()), default=0)
+                    native_ok = (best_rank[3] >= 2) if folder_script == "kr" else (best_rank[3] >= 1)
                     if (
-                        len(best_matched) == total_tracks
-                        and best_rank[2] == 1
+                        best_rank[0] == 1
+                        and len(best_matched) == total_tracks
+                        and native_ok
                         and (alb_cnt == 0 or abs(alb_cnt - total_tracks) <= 1)
                     ):
                         break

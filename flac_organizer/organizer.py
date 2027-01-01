@@ -25,9 +25,11 @@ from .lookup import (
     MetadataLookupClient,
     TrackHints,
     TrackLookupResult,
+    detect_folder_script_hint,
     extract_hints_from_path,
     has_hangul,
     has_japanese_script,
+    has_kana,
     has_non_latin_script,
     is_latin_only,
 )
@@ -445,6 +447,9 @@ def _has_matching_native_script(tags: dict[str, list[str]], kind: str) -> bool:
         if (val := extract_first(upper, key)) and not is_garbled_text(val)
     ]
     if kind == "kr":
+        # Reject any Japanese-Kana localized release for an existing Korean track
+        if any(has_kana(t) for t in texts):
+            return False
         return any(has_hangul(t) for t in texts)
     if kind == "jp":
         return any(has_japanese_script(t) for t in texts)
@@ -459,8 +464,9 @@ def _merge_lookup_tags(
     """Merge online lookup tags onto existing tags while always prioritizing clean native-language tags.
 
     Garbled/mojibake values in existing tags are discarded so clean online tags replace them.
-    Never overwrites a clean existing native (non-Latin) TITLE, ALBUM, ALBUMARTIST, or non-JP ARTIST
-    with a Latin-only / romanized value from online lookup.
+    Never overwrites a clean existing Korean Hangul field with English OR Japanese, never lets a
+    non-Hangul online ALBUMARTIST override a clean existing Hangul ARTIST when ALBUMARTIST was
+    absent, and never downgrades clean Japanese/other native fields to Latin-only.
     """
     merged: dict[str, list[str]] = {}
     for k, vals in original_raw.items():
@@ -469,20 +475,41 @@ def _merge_lookup_tags(
         if cleaned:
             merged[uk] = list(cleaned)
 
+    orig_native_kind = _tags_native_script_kind(merged)
+
     for k, vals in lookup_tags.items():
         uk = k.upper()
         cleaned = [v for v in vals if str(v).strip()]
         if not cleaned:
             continue
 
-        # Native-language priority guard: never downgrade an existing clean native field to Latin-only
-        if uk in ("TITLE", "ALBUM", "ALBUMARTIST", "ARTIST") and uk in merged:
-            existing_val = merged[uk][0]
+        if uk in ("TITLE", "ALBUM", "ALBUMARTIST", "ARTIST"):
             new_val = cleaned[0]
-            if has_non_latin_script(existing_val) and is_latin_only(new_val):
-                # Exception: Japanese artist rule intentionally sets ARTIST to English while ALBUMARTIST stays Kanji/JP
-                if not (uk == "ARTIST" and allow_en_artist_for_jp):
+            # Never write Japanese Kana into a track whose existing clean tags are Korean
+            if orig_native_kind == "kr" and has_kana(new_val):
+                continue
+
+            # If original file had clean Hangul ARTIST (and no ALBUMARTIST), don't let an English/JP
+            # online ALBUMARTIST override it — leave ALBUMARTIST to inherit the clean Hangul ARTIST!
+            if (
+                uk == "ALBUMARTIST"
+                and uk not in merged
+                and "ARTIST" in merged
+                and has_hangul(merged["ARTIST"][0])
+                and not has_hangul(new_val)
+            ):
+                continue
+
+            # Native-language priority guard per field
+            if uk in merged:
+                existing_val = merged[uk][0]
+                if has_hangul(existing_val) and not has_hangul(new_val):
+                    # Never overwrite Hangul with English/romanized OR Japanese Katakana/Kanji
                     continue
+                if has_non_latin_script(existing_val) and is_latin_only(new_val):
+                    # Exception: Japanese artist rule intentionally sets ARTIST to English while ALBUMARTIST stays Kanji/JP
+                    if not (uk == "ARTIST" and allow_en_artist_for_jp):
+                        continue
 
         if uk not in merged or uk in (
             "TITLE",
@@ -838,10 +865,14 @@ def organize_library(
             # Never splits leftover tracks piecemeal across providers; sends the full folder (all N tracks)
             # to the next provider until a complete, close-track-count, native-script album is confirmed.
             folder_states: dict[Path, FolderLookupState] = {
-                f: FolderLookupState() for f in folder_hints_map
+                f: FolderLookupState(folder_script=detect_folder_script_hint(hints_list))
+                for f, hints_list in folder_hints_map.items()
             }
             disc_states: dict[Path, FolderLookupState] = {
-                it.source: FolderLookupState() for it in lookup_disc_images
+                it.source: FolderLookupState(
+                    folder_script=detect_folder_script_hint([disc_hints_map[it.source]])
+                )
+                for it in lookup_disc_images
             }
 
             for p_idx, provider in enumerate(providers, start=2):

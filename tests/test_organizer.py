@@ -3120,5 +3120,294 @@ def test_whole_folder_no_piecemeal_splitting_across_providers(tmp_path: Path) ->
     assert "[Step 2-4/5] MusicBrainz 조회: [####################] 100.0% (3/3," in out
 
 
+def test_korean_album_never_hits_itunes_jp_and_upgrades_english_itunes_kr_to_mb_hangul(tmp_path: Path) -> None:
+    """Korean Hangul folder must NEVER query iTunes JP; if iTunes KR returns English artist/album,
+    it must continue to MusicBrainz, reject JP editions, resolve Korean artist alias, and upgrade to Hangul.
+    """
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+    _make_real_flac(inbox / "성시경 - 여기 내 맘속에" / "01. 여기 내 맘속에.flac", {})
+    _make_real_flac(inbox / "성시경 - 여기 내 맘속에" / "02. 안녕 나의 사랑.flac", {})
+
+    seen_urls: list[str] = []
+
+    def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        seen_urls.append(url)
+        # MUST NEVER query iTunes JP storefront for a Korean Hangul folder!
+        assert not ("itunes.apple.com" in url and "country=JP" in url), f"Unexpected JP query: {url}"
+
+        # iTunes KR returns English artist & album (simulating iTunes Search API ignoring lang=ko_kr)
+        if "itunes.apple.com/search" in url and "country=KR" in url and "entity=album" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 8801,
+                        "artistName": "Sung Si-kyung",
+                        "collectionName": "Here in My Heart",
+                        "primaryGenreName": "K-Pop",
+                        "trackCount": 2,
+                        "releaseDate": "2008-06-12T07:00:00Z",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=8801" in url:
+            return {
+                "resultCount": 3,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 8801},
+                    {"wrapperType": "track", "kind": "song", "trackName": "여기 내 맘속에", "artistName": "Sung Si-kyung", "trackNumber": 1, "trackCount": 2, "discNumber": 1, "discCount": 1, "primaryGenreName": "K-Pop"},
+                    {"wrapperType": "track", "kind": "song", "trackName": "안녕 나의 사랑", "artistName": "Sung Si-kyung", "trackNumber": 2, "trackCount": 2, "discNumber": 1, "discCount": 1, "primaryGenreName": "K-Pop"},
+                ],
+            }
+        if "api.discogs.com" in url:
+            return {"results": []}
+        # MusicBrainz returns BOTH a Japanese edition (higher raw score!) and the Korean original release
+        if "musicbrainz.org/ws/2/release/?" in url:
+            return {
+                "releases": [
+                    {
+                        "id": "mb-jp-hijack",
+                        "score": 100,
+                        "title": "ここに、僕の心の中に",
+                        "country": "JP",
+                        "date": "2008-09-01",
+                        "track-count": 2,
+                        "text-representation": {"script": "Jpan"},
+                        "artist-credit": [{"name": "ソン・シギョン", "artist": {"id": "art-ssk", "name": "Sung Si-kyung"}}],
+                    },
+                    {
+                        "id": "mb-kr-orig",
+                        "score": 95,
+                        "title": "여기, 내 맘속에",
+                        "country": "KR",
+                        "date": "2008-06-12",
+                        "track-count": 2,
+                        "text-representation": {"script": "Kore"},
+                        "artist-credit": [{"name": "Sung Si-kyung", "artist": {"id": "art-ssk", "name": "Sung Si-kyung"}}],
+                    },
+                ]
+            }
+        if "musicbrainz.org/ws/2/release/mb-kr-orig" in url:
+            return {
+                "id": "mb-kr-orig",
+                "title": "여기, 내 맘속에",
+                "country": "KR",
+                "date": "2008-06-12",
+                "artist-credit": [{"name": "Sung Si-kyung", "artist": {"id": "art-ssk", "name": "Sung Si-kyung"}}],
+                "media": [
+                    {
+                        "position": 1,
+                        "track-count": 2,
+                        "tracks": [
+                            {"position": 1, "title": "여기 내 맘속에", "recording": {"id": "r1", "title": "여기 내 맘속에"}},
+                            {"position": 2, "title": "안녕 나의 사랑", "recording": {"id": "r2", "title": "안녕 나의 사랑"}},
+                        ],
+                    }
+                ],
+            }
+        # Note: country is intentionally blank, only area.iso-3166-1-codes=['KR'] + both ko & ja aliases!
+        if "musicbrainz.org/ws/2/artist/art-ssk" in url:
+            return {
+                "id": "art-ssk",
+                "name": "Sung Si-kyung",
+                "country": "",
+                "area": {"name": "South Korea", "iso-3166-1-codes": ["KR"]},
+                "aliases": [
+                    {"name": "성시경", "locale": "ko", "primary": True},
+                    {"name": "ソン・シギョン", "locale": "ja", "primary": True},
+                ],
+            }
+        return {}
+
+    cfg = OrganizerConfig(mode="copy")
+    report = organize_library(
+        inbox,
+        library,
+        cfg,
+        lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_http),
+    )
+    assert not report.errors
+    out1 = library / "성시경" / "[2008.06.12] 여기, 내 맘속에 [16Bit-44.1kHz]" / "01. 여기 내 맘속에.flac"
+    out2 = library / "성시경" / "[2008.06.12] 여기, 내 맘속에 [16Bit-44.1kHz]" / "02. 안녕 나의 사랑.flac"
+    assert out1.is_file()
+    assert out2.is_file()
+    a1 = FLAC(out1)
+    assert a1["ALBUMARTIST"] == ["성시경"]
+    assert a1["ARTIST"] == ["성시경"]
+    assert a1["ALBUM"] == ["여기, 내 맘속에"]
+
+
+def test_korean_existing_tags_without_albumartist_protected_from_english_and_japanese(tmp_path: Path) -> None:
+    # Case A: Existing Hangul ARTIST & ALBUM (with NO ALBUMARTIST tag) vs English iTunes KR artist/album
+    in_a = tmp_path / "in_a"
+    out_a = tmp_path / "out_a"
+    _make_real_flac(
+        in_a / "김동률" / "01. 답장.flac",
+        {"artist": "김동률", "album": "답장", "title": "답장", "tracknumber": "1"},
+    )
+
+    def fake_en_only(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        if "itunes.apple.com/search" in url and "country=KR" in url and "entity=song" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackId": 91011,
+                        "collectionId": 9101,
+                        "trackName": "답장",
+                        "artistName": "Kim Dong Ryul",
+                        "collectionName": "Reply",
+                        "primaryGenreName": "K-Pop",
+                        "trackNumber": 1,
+                        "trackCount": 1,
+                        "discNumber": 1,
+                        "discCount": 1,
+                        "releaseDate": "2018-01-11T07:00:00Z",
+                    }
+                ],
+            }
+        return {}
+
+    cfg_a = OrganizerConfig(mode="copy")
+    cfg_a.lookup.providers = ["itunes"]
+    rep_a = organize_library(
+        in_a, out_a, cfg_a, lookup_client=MetadataLookupClient(cfg_a.lookup, http_get_json=fake_en_only)
+    )
+    assert not rep_a.errors
+    fa = out_a / "김동률" / "[2018.01.11] 답장 [16Bit-44.1kHz]" / "01. 답장.flac"
+    assert fa.is_file()
+    tags_a = FLAC(fa)
+    assert tags_a["ALBUMARTIST"] == ["김동률"]
+    assert tags_a["ARTIST"] == ["김동률"]
+    assert tags_a["ALBUM"] == ["답장"]
+
+    # Case B: Existing Hangul tags vs Japanese-localized release -> MUST reject JP Kana overwrite!
+    in_b = tmp_path / "in_b"
+    out_b = tmp_path / "out_b"
+    _make_real_flac(
+        in_b / "김동률" / "01. 답장.flac",
+        {"artist": "김동률", "album": "답장", "title": "답장", "tracknumber": "1", "date": "2018-01-11"},
+    )
+
+    def fake_jp_release(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        if "musicbrainz.org/ws/2/release/?" in url:
+            return {
+                "releases": [
+                    {
+                        "id": "mb-jp-only",
+                        "score": 95,
+                        "title": "返事 (Japanese Edition)",
+                        "country": "JP",
+                        "date": "2018-03-01",
+                        "track-count": 1,
+                        "text-representation": {"script": "Jpan"},
+                        "artist-credit": [{"name": "キム・ドンリュル", "artist": {"id": "art-kdr", "name": "キム・ドンリュル"}}],
+                    }
+                ]
+            }
+        if "musicbrainz.org/ws/2/release/mb-jp-only" in url:
+            return {
+                "id": "mb-jp-only",
+                "title": "返事",
+                "date": "2018-03-01",
+                "artist-credit": [{"name": "キム・ドンリュル", "artist": {"id": "art-kdr", "name": "キム・ドンリュル"}}],
+                "media": [{"position": 1, "track-count": 1, "tracks": [{"position": 1, "title": "답장", "recording": {"id": "r1", "title": "답장"}}]}],
+            }
+        return {}
+
+    cfg_b = OrganizerConfig(mode="copy")
+    cfg_b.lookup.providers = ["musicbrainz"]
+    rep_b = organize_library(
+        in_b, out_b, cfg_b, lookup_client=MetadataLookupClient(cfg_b.lookup, http_get_json=fake_jp_release)
+    )
+    assert not rep_b.errors
+    fb = out_b / "김동률" / "[2018.01.11] 답장 [16Bit-44.1kHz]" / "01. 답장.flac"
+    assert fb.is_file()
+    tags_b = FLAC(fb)
+    assert tags_b["ALBUMARTIST"] == ["김동률"]
+    assert tags_b["ALBUM"] == ["답장"]
+
+
+def test_english_named_kpop_album_prefers_kr_over_itunes_jp_katakana(tmp_path: Path) -> None:
+    """An English-named K-Pop folder (no Hangul in hints) must NOT stop on iTunes JP Katakana
+    when primaryGenreName is K-Pop — it must check KR and pick the clean Korean release.
+    """
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+    _make_real_flac(inbox / "IU - LILAC" / "01. LILAC.flac", {})
+    _make_real_flac(inbox / "IU - LILAC" / "02. Flu.flac", {})
+
+    def fake_itunes(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        if "itunes.apple.com/search" in url and "country=JP" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 3001,
+                        "artistName": "アイユー",
+                        "collectionName": "LILAC",
+                        "primaryGenreName": "K-Pop",
+                        "trackCount": 2,
+                        "releaseDate": "2021-03-25T07:00:00Z",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=3001" in url:
+            return {
+                "resultCount": 3,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 3001},
+                    {"wrapperType": "track", "kind": "song", "trackName": "LILAC", "artistName": "アイユー", "trackNumber": 1, "trackCount": 2, "discNumber": 1, "discCount": 1, "primaryGenreName": "K-Pop"},
+                    {"wrapperType": "track", "kind": "song", "trackName": "Flu", "artistName": "アイユー", "trackNumber": 2, "trackCount": 2, "discNumber": 1, "discCount": 1, "primaryGenreName": "K-Pop"},
+                ],
+            }
+        if "itunes.apple.com/search" in url and "country=KR" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 3002,
+                        "artistName": "아이유",
+                        "collectionName": "LILAC",
+                        "primaryGenreName": "K-Pop",
+                        "trackCount": 2,
+                        "releaseDate": "2021-03-25T07:00:00Z",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=3002" in url:
+            return {
+                "resultCount": 3,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 3002},
+                    {"wrapperType": "track", "kind": "song", "trackName": "라일락", "artistName": "아이유", "trackNumber": 1, "trackCount": 2, "discNumber": 1, "discCount": 1, "primaryGenreName": "K-Pop"},
+                    {"wrapperType": "track", "kind": "song", "trackName": "Flu", "artistName": "아이유", "trackNumber": 2, "trackCount": 2, "discNumber": 1, "discCount": 1, "primaryGenreName": "K-Pop"},
+                ],
+            }
+        return {}
+
+    cfg = OrganizerConfig(mode="copy")
+    cfg.lookup.providers = ["itunes"]
+    report = organize_library(
+        inbox,
+        library,
+        cfg,
+        lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_itunes),
+    )
+    assert not report.errors
+    p1 = library / "아이유" / "[2021.03.25] LILAC [16Bit-44.1kHz]" / "01. 라일락.flac"
+    p2 = library / "아이유" / "[2021.03.25] LILAC [16Bit-44.1kHz]" / "02. Flu.flac"
+    assert p1.is_file()
+    assert p2.is_file()
+    assert FLAC(p1)["ALBUMARTIST"] == ["아이유"]
+
+
+
 
 
