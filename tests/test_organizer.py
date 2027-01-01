@@ -3616,6 +3616,138 @@ def test_folder_korean_date_artist_album_prioritized_over_english_tags(tmp_path:
     assert a["DATE"] == ["2008-06-12"]
 
 
+def test_english_tags_in_korean_folder_upgraded_from_folder_and_filename(tmp_path: Path) -> None:
+    """When Korean songs have English-only TAGs inside a Korean-named folder/filename and online lookup
+    misses (or returns English-only iTunes KR), clean Hangul folder/filename info MUST be reflected in TAGs,
+    while respecting Korean category buckets ('가요') and multi-artist ('Various Artist') OST compilations.
+    """
+    # 1) Single-artist Korean album inside Korean bucket folder '가요', online misses completely
+    in1 = tmp_path / "in1"
+    out1 = tmp_path / "out1"
+    _make_real_flac(
+        in1 / "가요" / "[2008.06.12] 성시경 - 여기, 내 맘속에" / "01. 안녕 나의 사랑.flac",
+        {
+            "artist": "Sung Si-kyung",
+            "album": "Here in My Heart",
+            "date": "2008",
+            "tracknumber": "1",
+            "title": "Hello My Love",
+        },
+    )
+
+    cfg = OrganizerConfig(mode="copy")
+    rep1 = organize_library(
+        in1,
+        out1,
+        cfg,
+        lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=lambda u, h, t: {}),
+    )
+    assert not rep1.errors
+    p1 = out1 / "성시경" / "[2008.06.12] 여기, 내 맘속에 [16Bit-44.1kHz]" / "01. 안녕 나의 사랑.flac"
+    assert p1.is_file()
+    a1 = FLAC(p1)
+    assert a1["ALBUMARTIST"] == ["성시경"]
+    assert a1["ARTIST"] == ["성시경"]
+    assert a1["ALBUM"] == ["여기, 내 맘속에"]
+    assert a1["TITLE"] == ["안녕 나의 사랑"]
+    assert a1["DATE"] == ["2008-06-12"]
+
+    # 2) Multi-artist Korean OST compilation: ALBUM & Hangul filename TITLE upgrade, Various Artist preserved!
+    in2 = tmp_path / "in2"
+    out2 = tmp_path / "out2"
+    _make_real_flac(
+        in2 / "[2017.01.25] 도깨비 OST" / "01. Stay With Me.flac",
+        {
+            "artist": "Chanyeol & Punch",
+            "album": "Goblin OST",
+            "date": "2017",
+            "tracknumber": "1",
+            "title": "Stay With Me",
+        },
+    )
+    _make_real_flac(
+        in2 / "[2017.01.25] 도깨비 OST" / "02. 첫눈처럼 너에게 가겠다.flac",
+        {
+            "artist": "Ailee",
+            "album": "Goblin OST",
+            "date": "2017",
+            "tracknumber": "2",
+            "title": "I Will Go to You Like the First Snow",
+        },
+    )
+    rep2 = organize_library(
+        in2,
+        out2,
+        cfg,
+        lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=lambda u, h, t: {}),
+    )
+    assert not rep2.errors
+    ost1 = out2 / "Various Artist" / "[2017.01.25] 도깨비 OST [16Bit-44.1kHz]" / "01. Stay With Me.flac"
+    ost2 = out2 / "Various Artist" / "[2017.01.25] 도깨비 OST [16Bit-44.1kHz]" / "02. 첫눈처럼 너에게 가겠다.flac"
+    assert ost1.is_file()
+    assert ost2.is_file()
+    assert FLAC(ost1)["ALBUMARTIST"] == ["Various Artist"]
+    assert FLAC(ost1)["ARTIST"] == ["Chanyeol & Punch"]
+    assert FLAC(ost2)["ARTIST"] == ["Ailee"]
+    assert FLAC(ost2)["ALBUM"] == ["도깨비 OST"]
+    assert FLAC(ost2)["TITLE"] == ["첫눈처럼 너에게 가겠다"]
+
+    # 3) Nested 'Artist / Artist - Album' with iTunes KR returning English artist/album only -> folder Hangul upgrades tags!
+    in3 = tmp_path / "in3"
+    out3 = tmp_path / "out3"
+    _make_real_flac(
+        in3 / "성시경" / "성시경 - 여기, 내 맘속에" / "01. 안녕 나의 사랑.flac",
+        {
+            "artist": "Sung Si-kyung",
+            "album": "Here in My Heart",
+            "date": "2008",
+            "tracknumber": "1",
+            "title": "Hello My Love",
+        },
+    )
+
+    def fake_itunes_en_only(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        if "itunes.apple.com/search" in url and "country=KR" in url and "entity=song" in url:
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackId": 7101,
+                        "collectionId": 7100,
+                        "trackName": "안녕 나의 사랑",
+                        "artistName": "Sung Si-kyung",
+                        "collectionName": "Here in My Heart",
+                        "primaryGenreName": "K-Pop",
+                        "trackNumber": 1,
+                        "trackCount": 1,
+                        "discNumber": 1,
+                        "discCount": 1,
+                        "releaseDate": "2008-06-12T07:00:00Z",
+                    }
+                ],
+            }
+        return {}
+
+    rep3 = organize_library(
+        in3,
+        out3,
+        cfg,
+        lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_itunes_en_only),
+    )
+    assert not rep3.errors
+    p3 = out3 / "성시경" / "[2008.06.12] 여기, 내 맘속에 [16Bit-44.1kHz]" / "01. 안녕 나의 사랑.flac"
+    assert p3.is_file()
+    a3 = FLAC(p3)
+    assert a3["ALBUMARTIST"] == ["성시경"]
+    assert a3["ARTIST"] == ["성시경"]
+    assert a3["ALBUM"] == ["여기, 내 맘속에"]
+    assert a3["TITLE"] == ["안녕 나의 사랑"]
+    assert a3["DATE"] == ["2008-06-12"]
+
+
+
 
 
 

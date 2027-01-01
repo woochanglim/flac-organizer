@@ -110,6 +110,36 @@ _GENERIC_BUCKET_DIRS = frozenset(
         "misc",
         "new folder",
         "새 폴더",
+        "가요",
+        "국내",
+        "국내가요",
+        "한국",
+        "한국가요",
+        "한국음악",
+        "한국노래",
+        "발라드",
+        "힙합",
+        "알앤비",
+        "인디",
+        "트로트",
+        "팝",
+        "팝송",
+        "제이팝",
+        "케이팝",
+        "일본",
+        "일본음악",
+        "클래식",
+        "재즈",
+        "사운드트랙",
+        "신곡",
+        "최신곡",
+        "최신가요",
+        "음악",
+        "음원",
+        "다운로드",
+        "정리전",
+        "임시",
+        "테스트",
     }
 )
 
@@ -203,18 +233,27 @@ class TrackHints:
     filename_segments: list[str] = field(default_factory=list)
     # True when core lookup fields (artist/album/title) came from valid existing tags
     from_clean_tags: bool = False
-    # Explicitly preserved folder-derived hints and alternate artist/album names (e.g. folder KR vs tag EN)
+    # Explicitly preserved folder/filename-derived hints and alternate names (e.g. folder KR vs tag EN)
     folder_artist: str | None = None
     folder_album: str | None = None
     folder_date: str | None = None
+    fn_title: str | None = None
     alt_artists: list[str] = field(default_factory=list)
     alt_albums: list[str] = field(default_factory=list)
+    alt_titles: list[str] = field(default_factory=list)
 
     def candidate_titles(self) -> list[str]:
-        """Return deduplicated title candidates (primary title + split filename segments when not tag-driven)."""
+        """Return deduplicated title candidates (primary + Hangul filename/alternate titles)."""
         out: list[str] = []
         seen: set[str] = set()
-        for val in ([self.title] + ([] if self.from_clean_tags else self.filename_segments)):
+        candidates: list[str | None] = [self.title]
+        if self.fn_title and (not self.from_clean_tags or has_hangul(self.fn_title)):
+            candidates.append(self.fn_title)
+        if not self.from_clean_tags:
+            candidates.extend(self.filename_segments)
+        else:
+            candidates.extend(t for t in self.alt_titles if t != self.fn_title or has_hangul(t))
+        for val in candidates:
             if not val:
                 continue
             key = _norm_compare(val)
@@ -649,10 +688,19 @@ def extract_hints_from_path(
         if _is_generic_folder_name(parent_artist_cand):
             parent_artist_cand = None
 
-        if " - " in album_raw and (parent_artist_cand is None or len(rel_parts) == 1):
+        if " - " in album_raw:
             left, right = album_raw.split(" - ", 1)
-            folder_artist = left.strip() or parent_artist_cand
-            folder_album = right.strip() or None
+            left_s, right_s = left.strip(), right.strip()
+            if (
+                parent_artist_cand is None
+                or len(rel_parts) == 1
+                or _similarity(parent_artist_cand, left_s) >= 0.7
+            ):
+                folder_artist = left_s or parent_artist_cand
+                folder_album = right_s or None
+            else:
+                folder_artist = parent_artist_cand
+                folder_album = album_raw or None
         else:
             folder_artist = parent_artist_cand
             folder_album = album_raw or None
@@ -682,6 +730,7 @@ def extract_hints_from_path(
     hints.folder_artist = folder_artist
     hints.folder_album = folder_album
     hints.folder_date = folder_date
+    hints.fn_title = fn_title
 
     # Prioritize folder (date, artist, album) when structured or when folder is Korean Hangul vs English tags;
     # keep clean tags first when folder is unstructured/generic or when tags are Korean Hangul vs English folder.
@@ -706,7 +755,11 @@ def extract_hints_from_path(
         hints.artist = tag_ar or tag_aa or fn_artist or folder_artist
         hints.album = tag_album or folder_album or fn_album
 
-    hints.title = tag_title or fn_title
+    # Prefer Hangul filename title over English tag title for Korean search & matching
+    if fn_title and has_hangul(fn_title) and not (tag_title and has_hangul(tag_title)):
+        hints.title = fn_title
+    else:
+        hints.title = tag_title or fn_title
 
     # Pick the more specific date between folder_date and tag_date, preferring folder_date on tie
     if folder_date and tag_date_str:
@@ -714,7 +767,7 @@ def extract_hints_from_path(
     else:
         hints.date = folder_date or tag_date_str or fn_date
 
-    # Preserve deduplicated alternate artists & albums for cross-script verification
+    # Preserve deduplicated alternate artists, albums & titles for cross-script verification
     alt_a: list[str] = []
     seen_a: set[str] = set()
     for cand in (folder_artist, tag_aa, tag_ar):
@@ -734,6 +787,16 @@ def extract_hints_from_path(
                 seen_alb.add(k)
                 alt_alb.append(cand)
     hints.alt_albums = alt_alb
+
+    alt_t: list[str] = []
+    seen_t: set[str] = set()
+    for cand in (fn_title, tag_title):
+        if cand:
+            k = _norm_compare(cand)
+            if k and k not in seen_t:
+                seen_t.add(k)
+                alt_t.append(cand)
+    hints.alt_titles = alt_t
 
     hints.track_num = tag_track if tag_track is not None else fn_track
     hints.disc_num = (

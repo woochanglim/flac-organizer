@@ -533,6 +533,73 @@ def _merge_lookup_tags(
     return merged
 
 
+_FEAT_RE = re.compile(r"\b(?:feat\.?|ft\.?|featuring)\b", re.IGNORECASE)
+
+
+def _apply_korean_folder_hints_to_tags(
+    tags: dict[str, list[str]],
+    hint: TrackHints,
+    *,
+    is_various_artists: bool = False,
+) -> tuple[dict[str, list[str]], list[str]]:
+    """Upgrade English/Latin-only core tags using clean Korean Hangul folder/filename hints.
+
+    Only modifies a field when:
+      - The folder/filename provides clean Hangul (e.g. folder '성시경 - [2008.06.12] 여기 내 맘속에',
+        filename '01. 안녕 나의 사랑.flac'), AND
+      - The current tag value is missing or Latin-only (never overwrites existing Hangul or Japanese tags).
+    Respects multi-artist compilations (Various Artist) so track artists are never collapsed.
+    """
+    out = {k.upper(): list(v) for k, v in tags.items()}
+    changed: list[str] = []
+
+    if not is_various_artists and hint.folder_artist and has_hangul(hint.folder_artist):
+        cur_aa = extract_first(out, "ALBUMARTIST")
+        if not cur_aa or is_latin_only(cur_aa):
+            out["ALBUMARTIST"] = [hint.folder_artist]
+            changed.append("ALBUMARTIST")
+        cur_ar = extract_first(out, "ARTIST")
+        if not cur_ar or (is_latin_only(cur_ar) and not _FEAT_RE.search(cur_ar)):
+            out["ARTIST"] = [hint.folder_artist]
+            changed.append("ARTIST")
+
+    if hint.folder_album and has_hangul(hint.folder_album):
+        cur_alb = extract_first(out, "ALBUM")
+        if not cur_alb or is_latin_only(cur_alb):
+            out["ALBUM"] = [hint.folder_album]
+            changed.append("ALBUM")
+
+    if (
+        hint.fn_title
+        and has_hangul(hint.fn_title)
+        and len(hint.filename_segments) == 1
+    ):
+        cur_title = extract_first(out, "TITLE")
+        cur_aa = extract_first(out, "ALBUMARTIST") or ""
+        cur_ar = extract_first(out, "ARTIST") or ""
+        if (
+            (not cur_title or is_latin_only(cur_title))
+            and hint.fn_title.strip() not in (cur_aa.strip(), cur_ar.strip())
+        ):
+            out["TITLE"] = [hint.fn_title]
+            changed.append("TITLE")
+
+    if hint.folder_date:
+        cur_date = extract_first(out, "DATE")
+        if not cur_date:
+            out["DATE"] = [hint.folder_date]
+            changed.append("DATE")
+        elif (
+            len(hint.folder_date) > len(cur_date)
+            and cur_date[:4].isdigit()
+            and hint.folder_date.startswith(cur_date[:4])
+        ):
+            out["DATE"] = [hint.folder_date]
+            changed.append("DATE")
+
+    return out, changed
+
+
 def _analyze_release_folder_artists(
     scanned: list[_ScannedTrack],
     cfg: OrganizerConfig,
@@ -1049,6 +1116,40 @@ def organize_library(
     # Multi-artist folders are always unified under cfg.tags.various_artists_name ('Various Artist')
     # so files inside a single source folder are NEVER split across multiple folders.
     inferred_aa, forced_va_roots = _analyze_release_folder_artists(scanned, cfg)
+
+    # 3b. Upgrade English/Latin-only tags using Korean Hangul folder/filename info when online lookup
+    #     returned English-only tags or missed (preserves existing Hangul/Japanese tags and VA compilations).
+    reanalyze_artists = False
+    for item in scanned:
+        if _missing_core_tags(item.working_tags, cfg, is_disc_image=item.spec.is_disc_image):
+            continue
+        f_hint = extract_hints_from_path(
+            item.source,
+            input_dir,
+            item.working_tags,
+            ignore_existing_tags=(item.tag_issue == "unreadable"),
+        )
+        updated_kr, kr_fields = _apply_korean_folder_hints_to_tags(
+            item.working_tags,
+            f_hint,
+            is_various_artists=(item.release_root in forced_va_roots),
+        )
+        if kr_fields:
+            item.working_tags = updated_kr
+            album_raw = extract_first(item.working_tags, "ALBUM") or ""
+            item.album_key = (item.source.parent, clean_string(album_raw, cfg.tags).lower())
+            note = f"[folder KR -> {','.join(kr_fields)}]"
+            item.lookup_detail = f"{item.lookup_detail} {note}".strip()
+            logger.info(
+                "[FOLDER-KR-TAG] %s -> applied Hangul from folder/filename (%s)",
+                item.source.name,
+                ",".join(kr_fields),
+            )
+            if "ALBUMARTIST" in kr_fields or "ARTIST" in kr_fields:
+                reanalyze_artists = True
+
+    if reanalyze_artists:
+        inferred_aa, forced_va_roots = _analyze_release_folder_artists(scanned, cfg)
 
     # 4. Apply Japanese artist rule + normalize tags
     # Group strictly by release_root so every organized track from one source folder stays in ONE folder.
