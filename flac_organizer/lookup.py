@@ -203,6 +203,12 @@ class TrackHints:
     filename_segments: list[str] = field(default_factory=list)
     # True when core lookup fields (artist/album/title) came from valid existing tags
     from_clean_tags: bool = False
+    # Explicitly preserved folder-derived hints and alternate artist/album names (e.g. folder KR vs tag EN)
+    folder_artist: str | None = None
+    folder_album: str | None = None
+    folder_date: str | None = None
+    alt_artists: list[str] = field(default_factory=list)
+    alt_albums: list[str] = field(default_factory=list)
 
     def candidate_titles(self) -> list[str]:
         """Return deduplicated title candidates (primary title + split filename segments when not tag-driven)."""
@@ -605,19 +611,39 @@ def extract_hints_from_path(
         if "_" in raw_leaf and " " not in raw_leaf:
             raw_leaf = raw_leaf.replace("_", " ")
         album_raw = _strip_noise(raw_leaf)
-        # Extract date if attached to album folder name
+
+        # Extract date attached anywhere in album folder name:
+        #   [2008.06.12] Artist - Album | Artist - [2008.06.12] Album | Artist - Album (2008)
+        #   2008.06.12 - Artist - Album | 2008.06.12 Artist - Album
         dm1 = _LEADING_DATE_BRACKET_RE.match(album_raw)
         dm2 = _TRAILING_YEAR_BRACKET_RE.match(album_raw)
         dm3 = _LEADING_YEAR_DASH_RE.match(album_raw)
-        if dm1 and parse_date(dm1.group(1)):
-            folder_date = parse_date(dm1.group(1)).format("-")
+        dm4 = re.match(r"^\s*(\d{4}[-.]\d{1,2}(?:[-.]\d{1,2})?)\s+(.+)$", album_raw)
+        if dm1 and (pd1 := parse_date(dm1.group(1))):
+            folder_date = pd1.format("-")
             album_raw = dm1.group(2).strip()
-        elif dm2 and parse_date(dm2.group(2)):
-            folder_date = parse_date(dm2.group(2)).format("-")
+        elif dm2 and (pd2 := parse_date(dm2.group(2))):
+            folder_date = pd2.format("-")
             album_raw = dm2.group(1).strip()
-        elif dm3 and parse_date(dm3.group(1)):
-            folder_date = parse_date(dm3.group(1)).format("-")
+        elif dm3 and (pd3 := parse_date(dm3.group(1))):
+            folder_date = pd3.format("-")
             album_raw = dm3.group(2).strip()
+        elif dm4 and (pd4 := parse_date(dm4.group(1))):
+            folder_date = pd4.format("-")
+            album_raw = dm4.group(2).strip()
+        else:
+            # Handle inline bracketed date such as 'Artist - [2008.06.12] Album'
+            def _consume_folder_date(m: re.Match[str]) -> str:
+                nonlocal folder_date
+                pd = parse_date(m.group(1))
+                if pd is not None:
+                    if folder_date is None:
+                        folder_date = pd.format("-")
+                    return " "
+                return m.group(0)
+
+            album_raw = _INLINE_DATE_BRACKET_RE.sub(_consume_folder_date, album_raw)
+            album_raw = " ".join(album_raw.split()).strip(" -_")
 
         parent_artist_cand = _strip_noise(rel_parts[-2]) if len(rel_parts) >= 2 else None
         if _is_generic_folder_name(parent_artist_cand):
@@ -631,6 +657,8 @@ def extract_hints_from_path(
             folder_artist = parent_artist_cand
             folder_album = album_raw or None
 
+        if _is_generic_folder_name(folder_artist):
+            folder_artist = None
         if _is_generic_folder_name(folder_album):
             folder_album = None
 
@@ -639,7 +667,7 @@ def extract_hints_from_path(
         fn_album = fn_segments[0]
         fn_artist = None
 
-    # 3. Merge existing clean tags (highest priority when normal) with parsed folder/filename hints
+    # 3. Extract existing clean tags and combine with folder/filename hints
     tag_aa = _clean_tag_hint(upper, "ALBUMARTIST")
     tag_ar = _clean_tag_hint(upper, "ARTIST")
     tag_album = _clean_tag_hint(upper, "ALBUM")
@@ -647,14 +675,66 @@ def extract_hints_from_path(
     tag_track, _ = parse_index_and_total(_clean_tag_hint(upper, "TRACKNUMBER"))
     tag_disc, _ = parse_index_and_total(_clean_tag_hint(upper, "DISCNUMBER"))
     tag_date_obj = parse_date(_clean_tag_hint(upper, "DATE", "ORIGINALDATE", "YEAR"))
+    tag_date_str = tag_date_obj.format("-") if tag_date_obj else None
 
     hints.from_clean_tags = bool((tag_aa or tag_ar) and tag_album and tag_title)
     hints.filename_segments = list(fn_segments)
-    hints.albumartist = tag_aa or tag_ar or folder_artist or fn_artist
-    hints.artist = tag_ar or tag_aa or fn_artist or folder_artist
-    hints.album = tag_album or folder_album or fn_album
+    hints.folder_artist = folder_artist
+    hints.folder_album = folder_album
+    hints.folder_date = folder_date
+
+    # Prioritize folder (date, artist, album) when structured or when folder is Korean Hangul vs English tags;
+    # keep clean tags first when folder is unstructured/generic or when tags are Korean Hangul vs English folder.
+    folder_has_structured = bool(folder_artist and folder_album)
+    folder_has_hangul = any(has_hangul(x) for x in (folder_artist, folder_album) if x)
+    tag_has_hangul = any(has_hangul(x) for x in (tag_aa, tag_ar, tag_album) if x)
+
+    prefer_folder_hints = False
+    if folder_has_hangul and not tag_has_hangul:
+        prefer_folder_hints = True
+    elif tag_has_hangul and not folder_has_hangul:
+        prefer_folder_hints = False
+    elif folder_has_structured:
+        prefer_folder_hints = True
+
+    if prefer_folder_hints:
+        hints.albumartist = folder_artist or tag_aa or tag_ar or fn_artist
+        hints.artist = folder_artist or tag_ar or tag_aa or fn_artist
+        hints.album = folder_album or tag_album or fn_album
+    else:
+        hints.albumartist = tag_aa or tag_ar or folder_artist or fn_artist
+        hints.artist = tag_ar or tag_aa or fn_artist or folder_artist
+        hints.album = tag_album or folder_album or fn_album
+
     hints.title = tag_title or fn_title
-    hints.date = (tag_date_obj.format("-") if tag_date_obj else None) or folder_date or fn_date
+
+    # Pick the more specific date between folder_date and tag_date, preferring folder_date on tie
+    if folder_date and tag_date_str:
+        hints.date = folder_date if len(folder_date) >= len(tag_date_str) else tag_date_str
+    else:
+        hints.date = folder_date or tag_date_str or fn_date
+
+    # Preserve deduplicated alternate artists & albums for cross-script verification
+    alt_a: list[str] = []
+    seen_a: set[str] = set()
+    for cand in (folder_artist, tag_aa, tag_ar):
+        if cand:
+            k = _norm_compare(cand)
+            if k and k not in seen_a:
+                seen_a.add(k)
+                alt_a.append(cand)
+    hints.alt_artists = alt_a
+
+    alt_alb: list[str] = []
+    seen_alb: set[str] = set()
+    for cand in (folder_album, tag_album):
+        if cand:
+            k = _norm_compare(cand)
+            if k and k not in seen_alb:
+                seen_alb.add(k)
+                alt_alb.append(cand)
+    hints.alt_albums = alt_alb
+
     hints.track_num = tag_track if tag_track is not None else fn_track
     hints.disc_num = (
         tag_disc
@@ -847,6 +927,30 @@ def _result_has_jp_original(res: TrackLookupResult) -> bool:
     return False
 
 
+def tags_have_jp_contamination(tags: dict[str, list[str]]) -> bool:
+    """Return True if tags contain Japanese Kana OR pure-Kanji Japanese artist/album (without Hangul)."""
+    upper = {k.upper(): v for k, v in tags.items()}
+    vals = {
+        key: val
+        for key in ("ALBUM", "TITLE", "ALBUMARTIST", "ARTIST")
+        if (val := extract_first(upper, key))
+    }
+    if any(has_kana(v) for v in vals.values()):
+        return True
+    # Pure Kanji artist (e.g. 福山雅治, 中島美嘉, 米津玄師) without Hangul
+    for akey in ("ALBUMARTIST", "ARTIST"):
+        av = vals.get(akey)
+        if av and has_japanese_script(av):
+            return True
+    # Pure Kanji album/title when no Hangul exists anywhere in the tags
+    if not any(has_hangul(v) for v in vals.values()):
+        for tkey in ("ALBUM", "TITLE"):
+            tv = vals.get(tkey)
+            if tv and has_japanese_script(tv):
+                return True
+    return False
+
+
 def _result_has_kana(res: TrackLookupResult) -> bool:
     """Return True if resolved tags contain Japanese Hiragana/Katakana."""
     for key in ("ALBUM", "TITLE", "ALBUMARTIST", "ARTIST"):
@@ -854,6 +958,11 @@ def _result_has_kana(res: TrackLookupResult) -> bool:
         if val and has_kana(val):
             return True
     return False
+
+
+def _result_has_jp_contamination(res: TrackLookupResult) -> bool:
+    """Return True if resolved tags are contaminated with Japanese script (Kana or pure-Kanji artist/album)."""
+    return tags_have_jp_contamination(res.tags)
 
 
 def _result_has_hangul(res: TrackLookupResult) -> bool:
@@ -882,12 +991,54 @@ def _is_kpop_genre(genre: str | None) -> bool:
     return "k-pop" in g or "kpop" in g or "korean" in g
 
 
+def _script_family(text: str) -> str:
+    if has_hangul(text):
+        return "kr"
+    if has_japanese_script(text):
+        return "jp"
+    if is_latin_only(text):
+        return "latn"
+    return "other"
+
+
+def _names_match_same_script(a: str, b: str, threshold: float = 0.58) -> bool:
+    if not a or not b:
+        return False
+    if _similarity(a, b) >= threshold:
+        return True
+    na = _norm_compare(a)
+    nb = _norm_compare(b)
+    if len(na) >= 2 and len(nb) >= 2 and (na in nb or nb in na):
+        return True
+    return False
+
+
+def _extract_year_int(date_str: str | None) -> int | None:
+    if not date_str:
+        return None
+    pd = parse_date(date_str)
+    if pd is not None:
+        return pd.year
+    m = re.match(r"^\s*(\d{4})\b", str(date_str))
+    return int(m.group(1)) if m else None
+
+
 def detect_folder_script_hint(hints_list: list[TrackHints]) -> str | None:
     """Detect the native script of a folder from its clean hints: 'kr', 'jp', or None."""
     texts = [
         x
         for h in hints_list
-        for x in (h.albumartist, h.artist, h.album, h.title, *h.filename_segments)
+        for x in (
+            h.folder_artist,
+            h.folder_album,
+            h.albumartist,
+            h.artist,
+            h.album,
+            h.title,
+            *h.alt_artists,
+            *h.alt_albums,
+            *h.filename_segments,
+        )
         if x
     ]
     if any(has_hangul(t) for t in texts):
@@ -895,6 +1046,204 @@ def detect_folder_script_hint(hints_list: list[TrackHints]) -> str | None:
     if any(has_japanese_script(t) for t in texts):
         return "jp"
     return None
+
+
+def verify_album_match_against_hints(
+    hints_list: list[TrackHints],
+    matched: dict[Path, TrackLookupResult],
+    folder_script: str | None = None,
+) -> tuple[bool, str]:
+    """Strictly verify that a candidate album match is consistent with folder/tag (date, artist, album, titles).
+
+    Prevents matching a completely different artist, different era/year, or Japanese-script album
+    onto a Korean folder when only an album title or track count happens to coincide.
+    """
+    if not matched:
+        return False, "empty match"
+
+    if folder_script is None:
+        folder_script = detect_folder_script_hint(hints_list)
+
+    # 1. Hard block Japanese contamination (Kana OR pure-Kanji artist/album) on Korean folders
+    if folder_script == "kr" and any(_result_has_jp_contamination(r) for r in matched.values()):
+        return False, "Japanese script result rejected for Korean folder"
+
+    hint_by_path = {h.source: h for h in hints_list}
+
+    # Collect expected artists, albums, and years from folder & tag hints
+    va_norms = {"various artist", "various artists", "va", "v a"}
+    has_authoritative_source = any(
+        h.from_clean_tags or h.folder_artist or h.folder_date for h in hints_list
+    )
+
+    expected_artists: list[str] = []
+    seen_ea: set[str] = set()
+    for h in hints_list:
+        art_sources: list[str | None] = [h.folder_artist, h.albumartist, h.artist, *h.alt_artists]
+        # For untagged/garbled files with reversed mixed filenames (e.g. '01.One More Time-Daft Punk'),
+        # any split filename segment may be the artist name.
+        if not h.from_clean_tags and not h.folder_artist and len(h.filename_segments) >= 2:
+            art_sources.extend(h.filename_segments)
+        for a in art_sources:
+            if not a:
+                continue
+            nk = _norm_compare(a)
+            if nk and nk not in va_norms and nk not in seen_ea:
+                seen_ea.add(nk)
+                expected_artists.append(a)
+
+    expected_albums: list[str] = []
+    seen_ealb: set[str] = set()
+    for h in hints_list:
+        # Only treat an unstructured single folder name (like 'mix_reversed/' or 'single_tight/')
+        # as a strict expected album when we actually have clean tags, a folder artist, or a folder date.
+        if h.from_clean_tags or h.folder_artist or h.folder_date:
+            alb_sources: list[str | None] = [h.folder_album, h.album, *h.alt_albums]
+        else:
+            alb_sources = []
+        for alb in alb_sources:
+            if not alb:
+                continue
+            nk = _norm_compare(alb)
+            if nk and nk not in seen_ealb:
+                seen_ealb.add(nk)
+                expected_albums.append(alb)
+
+    expected_years: set[int] = set()
+    for h in hints_list:
+        for d in (h.folder_date, h.date):
+            yr = _extract_year_int(d)
+            if yr is not None:
+                expected_years.add(yr)
+
+    cand_artists: list[str] = []
+    seen_ca: set[str] = set()
+    cand_albums: list[str] = []
+    seen_calb: set[str] = set()
+    cand_years: set[int] = set()
+    any_jp_artist_resolved = False
+
+    for res in matched.values():
+        if res.jp_artist_status in ("applied", "already_compliant"):
+            any_jp_artist_resolved = True
+        for akey in ("ALBUMARTIST", "ARTIST"):
+            av = extract_first(res.tags, akey)
+            if av:
+                nk = _norm_compare(av)
+                if nk and nk not in va_norms and nk not in seen_ca:
+                    seen_ca.add(nk)
+                    cand_artists.append(av)
+        alb_v = extract_first(res.tags, "ALBUM")
+        if alb_v:
+            nk = _norm_compare(alb_v)
+            if nk and nk not in seen_calb:
+                seen_calb.add(nk)
+                cand_albums.append(alb_v)
+        yr = _extract_year_int(extract_first(res.tags, "DATE"))
+        if yr is not None:
+            cand_years.add(yr)
+
+    # 2. Release year consistency: reject different-era albums (year diff > 1)
+    if expected_years and cand_years:
+        min_year_diff = min(abs(ey - cy) for ey in expected_years for cy in cand_years)
+        if min_year_diff > 1:
+            return (
+                False,
+                f"release year mismatch (expected {sorted(expected_years)}, got {sorted(cand_years)})",
+            )
+
+    # 3. Genuine track-title consistency check
+    genuine_title_hits = 0
+    same_script_title_checks = 0
+    same_script_title_hits = 0
+    for path, res in matched.items():
+        h = hint_by_path.get(path)
+        res_title = extract_first(res.tags, "TITLE") or ""
+        if not h or not res_title:
+            continue
+        t_cands = h.candidate_titles()
+        if not t_cands:
+            continue
+        best_sim = max(_similarity(tc, res_title) for tc in t_cands)
+        if best_sim >= 0.55 or any(_names_match_same_script(tc, res_title, 0.55) for tc in t_cands):
+            genuine_title_hits += 1
+        # Check same-script title agreement
+        res_sf = _script_family(res_title)
+        same_sf_cands = [tc for tc in t_cands if _script_family(tc) == res_sf]
+        if same_sf_cands:
+            same_script_title_checks += 1
+            if any(_names_match_same_script(tc, res_title, 0.40) for tc in same_sf_cands):
+                same_script_title_hits += 1
+
+    if same_script_title_checks > 0 and same_script_title_hits == 0:
+        return False, "track titles do not match candidate album"
+
+    # 4. Album title consistency check
+    album_direct_match = False
+    if expected_albums and cand_albums:
+        album_direct_match = any(
+            _names_match_same_script(ea, ca, 0.58) for ea in expected_albums for ca in cand_albums
+        )
+        if not album_direct_match:
+            has_same_script_pair = any(
+                _script_family(ea) == _script_family(ca)
+                for ea in expected_albums
+                for ca in cand_albums
+            )
+            if has_same_script_pair:
+                return (
+                    False,
+                    f"album mismatch (expected {expected_albums[0]!r}, got {cand_albums[0]!r})",
+                )
+            # Cross-script album (e.g. KR '여기 내 맘속에' vs EN 'Here in My Heart'):
+            # require genuine track title matches so random albums can never slip in
+            if genuine_title_hits == 0:
+                return (
+                    False,
+                    f"unverified cross-script album mismatch (expected {expected_albums[0]!r}, got {cand_albums[0]!r})",
+                )
+    else:
+        album_direct_match = not has_authoritative_source or genuine_title_hits > 0
+
+    # 5. Artist consistency check
+    if expected_artists and cand_artists:
+        # Never allow a Hangul expected artist to match a Japanese-script candidate artist
+        if any(_script_family(ea) == "kr" for ea in expected_artists) and all(
+            _script_family(ca) == "jp" for ca in cand_artists
+        ):
+            return (
+                False,
+                f"Korean artist {expected_artists[0]!r} cannot match Japanese artist {cand_artists[0]!r}",
+            )
+
+        artist_direct_match = any(
+            _names_match_same_script(ea, ca, 0.58) for ea in expected_artists for ca in cand_artists
+        )
+        if not artist_direct_match:
+            has_same_script_pair = any(
+                _script_family(ea) == _script_family(ca)
+                for ea in expected_artists
+                for ca in cand_artists
+            )
+            if has_same_script_pair:
+                return (
+                    False,
+                    f"artist mismatch (expected {expected_artists[0]!r}, got {cand_artists[0]!r})",
+                )
+            # Cross-script artist (e.g. KR '성시경' vs EN 'Sung Si-kyung' or EN 'Kenshi Yonezu' vs JP '米津玄師'):
+            # require either resolved JP alias OR genuine track title hits
+            if not any_jp_artist_resolved and genuine_title_hits == 0:
+                return (
+                    False,
+                    f"unverified cross-script artist mismatch (expected {expected_artists[0]!r}, got {cand_artists[0]!r})",
+                )
+            if not album_direct_match and genuine_title_hits == 0:
+                return (
+                    False,
+                    f"unverified cross-script artist+album mismatch (expected {expected_artists[0]!r}, got {cand_artists[0]!r})",
+                )
+
+    return True, "ok"
 
 
 class MetadataLookupClient:
@@ -1209,7 +1558,7 @@ class MetadataLookupClient:
         alb_cnt = max((r.album_track_count for r in matched.values()), default=0)
         prox = track_count_proximity_score(alb_cnt, total_tracks)
         has_jp = any(_result_has_jp_original(r) for r in matched.values())
-        has_kana_res = any(_result_has_kana(r) for r in matched.values())
+        has_kana_res = any(_result_has_jp_contamination(r) for r in matched.values())
         has_kr = any(_result_has_hangul(r) for r in matched.values())
         has_kr_aa_alb = any(_result_has_hangul_album_or_artist(r) for r in matched.values())
         has_kpop = any(_is_kpop_genre(extract_first(r.tags, "GENRE")) for r in matched.values())
@@ -1250,7 +1599,7 @@ class MetadataLookupClient:
         m_cnt = len(matched)
         alb_cnt = max((r.album_track_count for r in matched.values()), default=0)
         prox = track_count_proximity_score(alb_cnt, total_tracks)
-        has_kana_res = any(_result_has_kana(r) for r in matched.values())
+        has_kana_res = any(_result_has_jp_contamination(r) for r in matched.values())
         has_kr = any(_result_has_hangul(r) for r in matched.values())
         has_kr_aa_alb = any(_result_has_hangul_album_or_artist(r) for r in matched.values())
         has_kpop = any(_is_kpop_genre(extract_first(r.tags, "GENRE")) for r in matched.values())
@@ -1684,18 +2033,27 @@ class MetadataLookupClient:
         if not results:
             return []
 
+        exp_year = _extract_year_int(date_hint)
         scored: list[tuple[float, float, dict[str, Any]]] = []
         for item in results:
             col_name = _strip_itunes_suffix(str(item.get("collectionName") or ""))
             art_name = str(item.get("artistName") or "")
             genre = str(item.get("primaryGenreName") or "")
             is_kpop = _is_kpop_genre(genre)
+            cand_year = _extract_year_int(str(item.get("releaseDate") or "")[:10])
+            if exp_year is not None and cand_year is not None and abs(cand_year - exp_year) > 1:
+                # Reject albums from a completely different era/year right away
+                continue
+            # Never match a Hangul artist to a Japanese-script artist
+            if artist and has_hangul(artist) and has_japanese_script(art_name):
+                continue
+
             alb_sim = _similarity(album, col_name)
             art_sim = _similarity(artist, art_name) if artist else 0.7
-            # Allow matching romanized/English artist against JP/KR native artist (or Hangul artist against EN on KR)
+            # Allow matching Latin/romanized artist against JP/KR native artist (or Hangul artist against EN on KR)
             if artist and (
-                (has_japanese_script(art_name) and not has_japanese_script(artist))
-                or (has_hangul(art_name) and not has_hangul(artist))
+                (has_japanese_script(art_name) and is_latin_only(artist))
+                or (has_hangul(art_name) and is_latin_only(artist))
                 or (country == "KR" and has_hangul(artist) and is_latin_only(art_name))
             ):
                 base_sim = alb_sim * 0.85 + max(art_sim, 0.5) * 0.15
@@ -1712,8 +2070,8 @@ class MetadataLookupClient:
             if country == "KR":
                 if has_hangul(col_name) or has_hangul(art_name):
                     total += 0.22
-                if has_kana(col_name) or has_kana(art_name):
-                    total -= 0.25
+                if has_kana(col_name) or has_kana(art_name) or has_japanese_script(art_name):
+                    total -= 0.30
             elif country == "JP":
                 if is_kpop:
                     # Never prefer Japanese katakana localization for a K-Pop release
@@ -1723,8 +2081,8 @@ class MetadataLookupClient:
                     has_japanese_script(col_name) or has_japanese_script(art_name)
                 ):
                     total += 0.18
-            if date_hint and str(item.get("releaseDate") or "").startswith(date_hint[:4]):
-                total += 0.08
+            if exp_year is not None and cand_year is not None and abs(cand_year - exp_year) <= 1:
+                total += 0.12
             scored.append((total, base_sim, item))
 
         scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
@@ -1788,6 +2146,12 @@ class MetadataLookupClient:
             nonlocal best_matched, best_rank
             if not cand_matched:
                 return False
+            ok, reason = verify_album_match_against_hints(
+                hints_list, cand_matched, folder_script=folder_script
+            )
+            if not ok:
+                logger.debug("iTunes candidate rejected (%s)", reason)
+                return False
             rank = self._album_match_rank(cand_matched, total_tracks, folder_script=folder_script)
             if rank > best_rank:
                 best_matched = cand_matched
@@ -1845,7 +2209,7 @@ class MetadataLookupClient:
         if not best_matched and total_tracks == 1 and hints_list[0].candidate_titles():
             song_res = self._lookup_single_itunes_song(hints_list[0], countries)
             if song_res is not None:
-                best_matched = {hints_list[0].source: song_res}
+                _consider({hints_list[0].source: song_res})
 
         if on_track_progress is not None:
             for h in hints_list:
@@ -1929,6 +2293,11 @@ class MetadataLookupClient:
                     folder_hints, album_obj, col_tracks, country, total_folder_tracks=total_folder_tracks
                 )
                 if len(matched) >= 2:
+                    ok, _ = verify_album_match_against_hints(
+                        folder_hints, matched, folder_script=folder_script
+                    )
+                    if not ok:
+                        continue
                     rank = self._album_match_rank(
                         matched, total_folder_tracks, folder_script=folder_script
                     )
@@ -1979,12 +2348,15 @@ class MetadataLookupClient:
                     and hint.track_num == tr_num
                     and (hint.disc_num is None or hint.disc_num == d_num)
                 )
+                cross_script_title = bool(
+                    hint.title and tr_title and _script_family(hint.title) != _script_family(tr_title)
+                )
 
                 if pos_match and title_sim >= 0.45:
                     score = 0.7 + 0.3 * title_sim
                 elif pos_match and not hint.title:
                     score = 0.78
-                elif pos_match and total_folder_tracks == len(tracks):
+                elif pos_match and total_folder_tracks == len(tracks) and (cross_script_title or title_sim >= 0.35):
                     score = 0.75 + 0.25 * title_sim
                 elif title_sim >= self.cfg.min_match_score:
                     score = title_sim
@@ -2187,6 +2559,12 @@ class MetadataLookupClient:
             nonlocal best_matched, best_rank
             if not cand_matched:
                 return False
+            ok, reason = verify_album_match_against_hints(
+                hints_list, cand_matched, folder_script=folder_script
+            )
+            if not ok:
+                logger.debug("MusicBrainz candidate rejected (%s)", reason)
+                return False
             rank = self._album_match_rank(cand_matched, total_tracks, folder_script=folder_script)
             if rank > best_rank:
                 best_matched = cand_matched
@@ -2291,6 +2669,28 @@ class MetadataLookupClient:
         )
 
         min_raw = self.cfg.min_match_score * 100.0
+        exp_year = _extract_year_int(date_hint)
+
+        def _is_eligible(rel: dict[str, Any]) -> bool:
+            if float(rel.get("score") or 0) < min_raw or not rel.get("id"):
+                return False
+            cand_year = _extract_year_int(str(rel.get("date") or ""))
+            if exp_year is not None and cand_year is not None and abs(cand_year - exp_year) > 1:
+                return False
+            if hint_has_kr:
+                title = str(rel.get("title") or "")
+                country = str(rel.get("country") or "").upper()
+                script = str((rel.get("text-representation") or {}).get("script") or "")
+                ac_names = " ".join(str(ac.get("name") or "") for ac in (rel.get("artist-credit") or []))
+                if (
+                    country == "JP"
+                    or script == "Jpan"
+                    or has_kana(title)
+                    or has_kana(ac_names)
+                    or has_japanese_script(ac_names)
+                ):
+                    return False
+            return True
 
         def _score_release(rel: dict[str, Any]) -> float:
             base = float(rel.get("score") or 0)
@@ -2318,10 +2718,10 @@ class MetadataLookupClient:
                     bonus += 25.0
                 if country == "KR":
                     bonus += 15.0
-                if script == "Jpan" or has_kana(title) or has_kana(ac_names):
-                    bonus -= 35.0
+                if script == "Jpan" or has_kana(title) or has_kana(ac_names) or has_japanese_script(ac_names):
+                    bonus -= 40.0
                 if country == "JP":
-                    bonus -= 20.0
+                    bonus -= 25.0
             elif any_kr_candidate and not hint_has_jp:
                 # English/romanized hints with a Korean release available: prefer KR over JP localization
                 if script == "Kore" or has_hangul(title) or has_hangul(ac_names):
@@ -2338,16 +2738,17 @@ class MetadataLookupClient:
                 if script == "Latn" and country != "JP" and not has_japanese_script(title):
                     bonus -= 10.0
 
-            if date_hint and str(rel.get("date") or "").startswith(date_hint[:4]):
-                bonus += 8.0
+            cand_year = _extract_year_int(str(rel.get("date") or ""))
+            if exp_year is not None and cand_year is not None and abs(cand_year - exp_year) <= 1:
+                bonus += 15.0
 
             if artist and ac_names:
                 sim = _similarity(artist, ac_names)
-                bonus += sim * 10.0
+                bonus += sim * 25.0
 
             return score + bonus
 
-        eligible = [r for r in releases if float(r.get("score") or 0) >= min_raw and r.get("id")]
+        eligible = [r for r in releases if _is_eligible(r)]
         if not eligible:
             return []
 
@@ -2491,6 +2892,11 @@ class MetadataLookupClient:
             )
             if not cand_matched:
                 continue
+            ok, _ = verify_album_match_against_hints(
+                hints_list, cand_matched, folder_script=folder_script
+            )
+            if not ok:
+                continue
             rank = self._album_match_rank(
                 cand_matched, total_folder_tracks, folder_script=folder_script
             )
@@ -2612,11 +3018,15 @@ class MetadataLookupClient:
                     and (hint.disc_num is None or hint.disc_num == disc_pos)
                 )
 
+                cross_script_title = bool(
+                    hint.title and tr_title and _script_family(hint.title) != _script_family(tr_title)
+                )
+
                 if pos_match and title_sim >= 0.45:
                     score = 0.7 + 0.3 * title_sim
                 elif pos_match and not hint.title:
                     score = 0.78
-                elif pos_match and len(hints_list) == album_tc:
+                elif pos_match and len(hints_list) == album_tc and (cross_script_title or title_sim >= 0.35):
                     # Same track count & exact disc/track position (e.g. English filename vs JP title!)
                     score = 0.75 + 0.25 * title_sim
                 elif title_sim >= self.cfg.min_match_score:
@@ -2875,7 +3285,14 @@ class MetadataLookupClient:
                     and hint.track_num == t_num
                     and (hint.disc_num is None or hint.disc_num == d_num)
                 )
-                if pos_match and (sim >= 0.45 or len(hints_list) == album_tc or not hint.title):
+                cross_script_title = bool(
+                    hint.title and t_title and _script_family(hint.title) != _script_family(t_title)
+                )
+                if pos_match and (
+                    sim >= 0.45
+                    or not hint.title
+                    or (len(hints_list) == album_tc and (cross_script_title or sim >= 0.35))
+                ):
                     score = max(0.75, 0.7 + 0.3 * sim)
                 elif sim >= self.cfg.min_match_score:
                     score = sim
@@ -2985,12 +3402,19 @@ class MetadataLookupClient:
             return {}
 
         target_query = f"{artist_hint or ''} {album_hint or title_hint or ''}".strip()
+        exp_year = _extract_year_int(next((h.date for h in hints_list if h.date), None))
 
         def _score_discogs(item: dict[str, Any]) -> float:
             title = str(item.get("title") or "")
             country = str(item.get("country") or "").lower()
             formats = [str(f).lower() for f in (item.get("format") or [])]
             s = _similarity(target_query, title) * 100.0
+            cand_year = _extract_year_int(str(item.get("year") or ""))
+            if exp_year is not None and cand_year is not None:
+                if abs(cand_year - exp_year) <= 1:
+                    s += 15.0
+                else:
+                    s -= 40.0
             if total_tracks >= 4:
                 if "album" in formats:
                     s += 8.0
@@ -3004,9 +3428,9 @@ class MetadataLookupClient:
                 if has_hangul(title):
                     s += 25.0
                 if country == "japan":
-                    s -= 20.0
-                if has_kana(title):
-                    s -= 35.0
+                    s -= 30.0
+                if has_kana(title) or has_japanese_script(title):
+                    s -= 40.0
             elif self.cfg.prefer_japanese_script:
                 if country == "japan":
                     s += 20.0
@@ -3038,21 +3462,27 @@ class MetadataLookupClient:
             if detail:
                 cand_matched = self._match_hints_to_discogs_release(hints_list, rel_key, detail)
                 if cand_matched:
-                    rank = self._album_match_rank(
-                        cand_matched, total_tracks, folder_script=folder_script
+                    ok, reason = verify_album_match_against_hints(
+                        hints_list, cand_matched, folder_script=folder_script
                     )
-                    if rank > best_rank:
-                        best_matched = cand_matched
-                        best_rank = rank
-                    alb_cnt = max((r.album_track_count for r in best_matched.values()), default=0)
-                    native_ok = (best_rank[3] >= 2) if folder_script == "kr" else (best_rank[3] >= 1)
-                    if (
-                        best_rank[0] == 1
-                        and len(best_matched) == total_tracks
-                        and native_ok
-                        and (alb_cnt == 0 or abs(alb_cnt - total_tracks) <= 1)
-                    ):
-                        break
+                    if not ok:
+                        logger.debug("Discogs candidate %s rejected (%s)", rel_key, reason)
+                    else:
+                        rank = self._album_match_rank(
+                            cand_matched, total_tracks, folder_script=folder_script
+                        )
+                        if rank > best_rank:
+                            best_matched = cand_matched
+                            best_rank = rank
+                        alb_cnt = max((r.album_track_count for r in best_matched.values()), default=0)
+                        native_ok = (best_rank[3] >= 2) if folder_script == "kr" else (best_rank[3] >= 1)
+                        if (
+                            best_rank[0] == 1
+                            and len(best_matched) == total_tracks
+                            and native_ok
+                            and (alb_cnt == 0 or abs(alb_cnt - total_tracks) <= 1)
+                        ):
+                            break
             if fetched >= 3:
                 break
 

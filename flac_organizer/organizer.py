@@ -32,6 +32,7 @@ from .lookup import (
     has_kana,
     has_non_latin_script,
     is_latin_only,
+    tags_have_jp_contamination,
 )
 from .naming import (
     build_relative_target,
@@ -447,8 +448,8 @@ def _has_matching_native_script(tags: dict[str, list[str]], kind: str) -> bool:
         if (val := extract_first(upper, key)) and not is_garbled_text(val)
     ]
     if kind == "kr":
-        # Reject any Japanese-Kana localized release for an existing Korean track
-        if any(has_kana(t) for t in texts):
+        # Reject any Japanese-localized release (Kana OR pure-Kanji artist/album) for an existing Korean track
+        if tags_have_jp_contamination(tags):
             return False
         return any(has_hangul(t) for t in texts)
     if kind == "jp":
@@ -485,8 +486,11 @@ def _merge_lookup_tags(
 
         if uk in ("TITLE", "ALBUM", "ALBUMARTIST", "ARTIST"):
             new_val = cleaned[0]
-            # Never write Japanese Kana into a track whose existing clean tags are Korean
-            if orig_native_kind == "kr" and has_kana(new_val):
+            # Never write Japanese Kana or pure-Kanji Japanese artist into a Korean track
+            if orig_native_kind == "kr" and (
+                has_kana(new_val)
+                or (uk in ("ALBUMARTIST", "ARTIST") and has_japanese_script(new_val))
+            ):
                 continue
 
             # If original file had clean Hangul ARTIST (and no ALBUMARTIST), don't let an English/JP

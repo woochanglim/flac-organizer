@@ -3408,6 +3408,215 @@ def test_english_named_kpop_album_prefers_kr_over_itunes_jp_katakana(tmp_path: P
     assert FLAC(p1)["ALBUMARTIST"] == ["아이유"]
 
 
+def test_wrong_artist_wrong_era_kanji_jp_rejected_and_existing_tags_kept(tmp_path: Path) -> None:
+    """When online providers only return a DIFFERENT artist from a DIFFERENT era (including a pure-Kanji
+    Japanese artist like 福山雅治 with no Katakana, or another Korean singer) sharing the same album title
+    and track count, ALL mismatches MUST be rejected and existing clean Korean tags MUST be kept intact.
+    """
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+    _make_real_flac(
+        inbox / "[1998.05.01] 이승철 - Memories" / "01. 기억.flac",
+        {"artist": "이승철", "album": "Memories", "date": "1998-05-01", "tracknumber": "1", "title": "기억"},
+    )
+    _make_real_flac(
+        inbox / "[1998.05.01] 이승철 - Memories" / "02. 사랑.flac",
+        {"artist": "이승철", "album": "Memories", "date": "1998-05-01", "tracknumber": "2", "title": "사랑"},
+    )
+
+    def fake_wrong_artists(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        # iTunes KR album-only fallback returns a pure-Kanji Japanese artist (2021) + different Korean artist (2019)
+        if "itunes.apple.com/search" in url and "entity=album" in url:
+            if "%EC%9D%B4%EC%8A%B9%EC%B2%A0" in url:
+                return {"resultCount": 0, "results": []}
+            return {
+                "resultCount": 2,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 5501,
+                        "artistName": "福山雅治",
+                        "collectionName": "Memories",
+                        "trackCount": 2,
+                        "releaseDate": "2021-07-01T07:00:00Z",
+                    },
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 5502,
+                        "artistName": "김종국",
+                        "collectionName": "Memories",
+                        "trackCount": 2,
+                        "releaseDate": "2019-03-10T07:00:00Z",
+                    },
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=5501" in url:
+            return {
+                "resultCount": 3,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 5501},
+                    {"wrapperType": "track", "kind": "song", "trackName": "記憶", "artistName": "福山雅治", "trackNumber": 1, "trackCount": 2, "discNumber": 1, "discCount": 1},
+                    {"wrapperType": "track", "kind": "song", "trackName": "愛", "artistName": "福山雅治", "trackNumber": 2, "trackCount": 2, "discNumber": 1, "discCount": 1},
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=5502" in url:
+            return {
+                "resultCount": 3,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 5502},
+                    {"wrapperType": "track", "kind": "song", "trackName": "다른노래1", "artistName": "김종국", "trackNumber": 1, "trackCount": 2, "discNumber": 1, "discCount": 1},
+                    {"wrapperType": "track", "kind": "song", "trackName": "다른노래2", "artistName": "김종국", "trackNumber": 2, "trackCount": 2, "discNumber": 1, "discCount": 1},
+                ],
+            }
+        # MusicBrainz release-only fallback returns a same-year (1998) pure-Kanji JP artist AND a same-year different KR artist!
+        if "musicbrainz.org/ws/2/release/?" in url:
+            if "artist" in url:
+                return {"releases": []}
+            return {
+                "releases": [
+                    {
+                        "id": "mb-kanji-1998",
+                        "score": 100,
+                        "title": "Memories",
+                        "country": "JP",
+                        "date": "1998-05-01",
+                        "track-count": 2,
+                        "text-representation": {"script": "Jpan"},
+                        "artist-credit": [{"name": "福山雅治", "artist": {"id": "art-fukuyama", "name": "福山雅治"}}],
+                    },
+                    {
+                        "id": "mb-other-kr-1998",
+                        "score": 100,
+                        "title": "Memories",
+                        "country": "KR",
+                        "date": "1998-05-01",
+                        "track-count": 2,
+                        "text-representation": {"script": "Kore"},
+                        "artist-credit": [{"name": "김종국", "artist": {"id": "art-kjk", "name": "김종국"}}],
+                    },
+                ]
+            }
+        if "musicbrainz.org/ws/2/release/mb-other-kr-1998" in url:
+            return {
+                "id": "mb-other-kr-1998",
+                "title": "Memories",
+                "country": "KR",
+                "date": "1998-05-01",
+                "artist-credit": [{"name": "김종국", "artist": {"id": "art-kjk", "name": "김종국"}}],
+                "media": [
+                    {
+                        "position": 1,
+                        "track-count": 2,
+                        "tracks": [
+                            {"position": 1, "title": "기억", "recording": {"id": "r1", "title": "기억"}},
+                            {"position": 2, "title": "사랑", "recording": {"id": "r2", "title": "사랑"}},
+                        ],
+                    }
+                ],
+            }
+        if "musicbrainz.org/ws/2/artist/art-kjk" in url:
+            return {"id": "art-kjk", "name": "김종국", "country": "KR", "aliases": []}
+        return {}
+
+    cfg = OrganizerConfig(mode="copy")
+    report = organize_library(
+        inbox,
+        library,
+        cfg,
+        lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_wrong_artists),
+    )
+    assert not report.errors
+    assert all(rec.tag_source == "existing" for rec in report.tracks)
+    p1 = library / "이승철" / "[1998.05.01] Memories [16Bit-44.1kHz]" / "01. 기억.flac"
+    p2 = library / "이승철" / "[1998.05.01] Memories [16Bit-44.1kHz]" / "02. 사랑.flac"
+    assert p1.is_file()
+    assert p2.is_file()
+    a1 = FLAC(p1)
+    assert a1["ALBUMARTIST"] == ["이승철"]
+    assert a1["ARTIST"] == ["이승철"]
+    assert a1["ALBUM"] == ["Memories"]
+    assert a1["DATE"] == ["1998-05-01"]
+
+
+def test_folder_korean_date_artist_album_prioritized_over_english_tags(tmp_path: Path) -> None:
+    """When folder name has Korean artist, album, and exact date ('성시경 - [2008.06.12] 여기 내 맘속에')
+    while existing tags are in English, search MUST prioritize the Korean folder hints (never hitting iTunes JP)
+    and match the Korean Hangul release.
+    """
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+    _make_real_flac(
+        inbox / "성시경 - [2008.06.12] 여기 내 맘속에" / "01. 안녕 나의 사랑.flac",
+        {
+            "artist": "Sung Si-kyung",
+            "album": "Here in My Heart",
+            "date": "2008",
+            "tracknumber": "1",
+            "title": "Hello My Love",
+        },
+    )
+
+    queried_urls: list[str] = []
+
+    def fake_http(url: str, headers: dict[str, str], timeout: float) -> dict[str, Any]:
+        queried_urls.append(url)
+        assert not ("itunes.apple.com" in url and "country=JP" in url), f"Unexpected JP query: {url}"
+        if "itunes.apple.com/search" in url and "country=KR" in url and "entity=album" in url:
+            # Must search using Korean folder artist '성시경' & album '여기 내 맘속에'!
+            assert "%EC%84%B1%EC%8B%9C%EA%B2%BD" in url or "%EC%97%AC%EA%B8%B0" in url
+            return {
+                "resultCount": 1,
+                "results": [
+                    {
+                        "wrapperType": "collection",
+                        "collectionId": 6601,
+                        "artistName": "성시경",
+                        "collectionName": "여기, 내 맘속에",
+                        "primaryGenreName": "K-Pop",
+                        "trackCount": 1,
+                        "releaseDate": "2008-06-12T07:00:00Z",
+                    }
+                ],
+            }
+        if "itunes.apple.com/lookup" in url and "id=6601" in url:
+            return {
+                "resultCount": 2,
+                "results": [
+                    {"wrapperType": "collection", "collectionId": 6601},
+                    {
+                        "wrapperType": "track",
+                        "kind": "song",
+                        "trackName": "안녕 나의 사랑",
+                        "artistName": "성시경",
+                        "trackNumber": 1,
+                        "trackCount": 1,
+                        "discNumber": 1,
+                        "discCount": 1,
+                        "primaryGenreName": "K-Pop",
+                    },
+                ],
+            }
+        return {}
+
+    cfg = OrganizerConfig(mode="copy")
+    report = organize_library(
+        inbox,
+        library,
+        cfg,
+        lookup_client=MetadataLookupClient(cfg.lookup, http_get_json=fake_http),
+    )
+    assert not report.errors
+    out = library / "성시경" / "[2008.06.12] 여기, 내 맘속에 [16Bit-44.1kHz]" / "01. 안녕 나의 사랑.flac"
+    assert out.is_file()
+    a = FLAC(out)
+    assert a["ALBUMARTIST"] == ["성시경"]
+    assert a["ARTIST"] == ["성시경"]
+    assert a["ALBUM"] == ["여기, 내 맘속에"]
+    assert a["TITLE"] == ["안녕 나의 사랑"]
+    assert a["DATE"] == ["2008-06-12"]
+
+
+
 
 
 
