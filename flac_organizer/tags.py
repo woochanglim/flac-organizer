@@ -254,6 +254,49 @@ def parse_index_and_total(raw: str | None) -> tuple[int | None, int | None]:
     return None, None
 
 
+_RELEASE_TYPE_WORDS = (
+    r"(?:"
+    r"(?:\d+(?:st|nd|rd|th)\s+)?"
+    r"(?:(?:digital|maxi|cd|promo|double|lead|pre-?release)\s+)?single|"
+    r"(?:\d+(?:st|nd|rd|th)\s+)?(?:mini\s*album|ep)|"
+    r"(?:\d+(?:st|nd|rd|th)\s+)?"
+    r"(?:(?:full|studio|regular|repackage|special|best|live|compilation|debut|digital)\s+)?album|"
+    r"compilation|"
+    r"(?:디지털\s*)?싱글|"
+    r"미니\s*앨범|"
+    r"(?:정규|스페셜|리패키지|베스트|라이브|컴필레이션)\s*앨범|"
+    r"앨범"
+    r")"
+)
+_ALBUM_DASH_RELEASE_TYPE_RE = re.compile(
+    rf"\s*[-–—]\s*{_RELEASE_TYPE_WORDS}\s*$",
+    re.IGNORECASE,
+)
+_ALBUM_BRACKET_RELEASE_TYPE_RE = re.compile(
+    rf"\s*[\[(]\s*{_RELEASE_TYPE_WORDS}\s*[\])]\s*$",
+    re.IGNORECASE,
+)
+
+
+def strip_album_release_type(album: str) -> str:
+    """Remove trailing release-type suffixes such as ' - Single', ' - Album', ' - EP', '(Single)', ' - 싱글'.
+
+    Only strips suffixes preceded by a dash separator (' - ', ' – ', ' — ') or enclosed in
+    trailing parentheses/brackets ('(...)', '[...]'), and never empties an album title.
+    """
+    text = album.strip()
+    if not text:
+        return text
+
+    for _ in range(3):
+        updated = _ALBUM_DASH_RELEASE_TYPE_RE.sub("", text).strip()
+        updated = _ALBUM_BRACKET_RELEASE_TYPE_RE.sub("", updated).strip()
+        if not updated or updated == text:
+            break
+        text = updated
+    return text
+
+
 def clean_string(value: str, cfg: TagConfig) -> str:
     """Apply Unicode NFC normalization and whitespace cleanup to a tag value."""
     out = value
@@ -304,6 +347,13 @@ def normalize_tags(
             cleaned = [v for v in cleaned if v != ""]
         if cleaned:
             after[uk] = cleaned
+
+    # Strip trailing release-type labels from ALBUM (e.g. ' - Single', ' - Album', ' - EP', '(Single)')
+    if cfg.strip_album_release_type and "ALBUM" in after:
+        stripped = [strip_album_release_type(v) for v in after["ALBUM"]]
+        stripped = [v for v in stripped if v]
+        if stripped:
+            after["ALBUM"] = stripped
 
     # Migrate legacy YEAR -> DATE if DATE is absent
     if "DATE" not in after and "YEAR" in after:

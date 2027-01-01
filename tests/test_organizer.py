@@ -3747,6 +3747,96 @@ def test_english_tags_in_korean_folder_upgraded_from_folder_and_filename(tmp_pat
     assert a3["DATE"] == ["2008-06-12"]
 
 
+def test_strip_album_release_type_unit_and_e2e(tmp_path: Path) -> None:
+    from flac_organizer.tags import strip_album_release_type
+
+    # 1) Unit tests: strip dash & bracket/paren release types
+    assert strip_album_release_type("Dynamite - Single") == "Dynamite"
+    assert strip_album_release_type("LILAC - Album") == "LILAC"
+    assert strip_album_release_type("Get Up - EP") == "Get Up"
+    assert strip_album_release_type("Love Dive - Digital Single") == "Love Dive"
+    assert strip_album_release_type("Palette - 4th Album") == "Palette"
+    assert strip_album_release_type("Butter (Single)") == "Butter"
+    assert strip_album_release_type("Ditto [EP]") == "Ditto"
+    assert strip_album_release_type("좋은 날 - 싱글") == "좋은 날"
+    assert strip_album_release_type("밤양갱 (디지털 싱글)") == "밤양갱"
+    assert strip_album_release_type("여기, 내 맘속에 - 정규앨범") == "여기, 내 맘속에"
+
+    # Safety: NEVER strip genuine album titles or empty the album name
+    assert strip_album_release_type("The Album") == "The Album"
+    assert strip_album_release_type("DSF64 Album") == "DSF64 Album"
+    assert strip_album_release_type("Single") == "Single"
+    assert strip_album_release_type("도깨비 OST") == "도깨비 OST"
+    assert strip_album_release_type("Discovery - Deluxe Edition") == "Discovery - Deluxe Edition"
+
+    # 2) Folder parsing: '좋은 날 - Single' must NOT split as artist='좋은 날', album='Single'
+    h1 = extract_hints_from_path(
+        tmp_path / "좋은 날 - Single" / "01. 좋은 날.flac",
+        tmp_path,
+        {},
+    )
+    assert h1.folder_artist is None
+    assert h1.folder_album == "좋은 날"
+
+    h2 = extract_hints_from_path(
+        tmp_path / "아이유 - 좋은 날 - Single" / "01. 좋은 날.flac",
+        tmp_path,
+        {},
+    )
+    assert h2.folder_artist == "아이유"
+    assert h2.folder_album == "좋은 날"
+
+    # 3) E2E: tags & folder names with ' - Album' / ' - Single' / '(EP)' are cleaned in BOTH tags and target paths
+    inbox = tmp_path / "inbox"
+    library = tmp_path / "library"
+    _make_real_flac(
+        inbox / "[2021.03.25] 아이유 - LILAC - Album" / "01. 라일락.flac",
+        {
+            "artist": "아이유",
+            "album": "LILAC - Album",
+            "date": "2021-03-25",
+            "tracknumber": "1",
+            "title": "라일락",
+        },
+    )
+    _make_real_flac(
+        inbox / "방탄소년단 - Dynamite - Single" / "01. Dynamite.flac",
+        {
+            "artist": "방탄소년단",
+            "album": "Dynamite - Single",
+            "date": "2020-08-21",
+            "tracknumber": "1",
+            "title": "Dynamite",
+        },
+    )
+    _make_real_flac(
+        inbox / "NewJeans - Get Up (EP)" / "01. Super Shy.flac",
+        {
+            "artist": "NewJeans",
+            "album": "Get Up (EP)",
+            "date": "2023-07-21",
+            "tracknumber": "1",
+            "title": "Super Shy",
+        },
+    )
+
+    cfg = OrganizerConfig(mode="copy")
+    cfg.lookup.enabled = False
+    report = organize_library(inbox, library, cfg)
+    assert not report.errors
+
+    p_alb = library / "아이유" / "[2021.03.25] LILAC [16Bit-44.1kHz]" / "01. 라일락.flac"
+    p_sng = library / "방탄소년단" / "[2020.08.21] Dynamite [16Bit-44.1kHz]" / "01. Dynamite.flac"
+    p_ep = library / "NewJeans" / "[2023.07.21] Get Up [16Bit-44.1kHz]" / "01. Super Shy.flac"
+    assert p_alb.is_file()
+    assert p_sng.is_file()
+    assert p_ep.is_file()
+    assert FLAC(p_alb)["ALBUM"] == ["LILAC"]
+    assert FLAC(p_sng)["ALBUM"] == ["Dynamite"]
+    assert FLAC(p_ep)["ALBUM"] == ["Get Up"]
+
+
+
 
 
 

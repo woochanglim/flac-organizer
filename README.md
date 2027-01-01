@@ -56,6 +56,7 @@
 
 ### 4. 태그(Vorbis Comment) 일관화 & ReplayGain (Track & Album)
 - 한글 자소 분리(NFD → NFC) 통일, 공백·빈 태그 정리, `TRACKNUMBER`/`TRACKTOTAL`·`DISCNUMBER`/`DISCTOTAL` 분리, `DATE` 표준화, 다중 아티스트 폴더 `Various Artist` 통합, 임베디드 커버 아트 보존.
+- **앨범 발매 유형 문구 자동 제거**: 폴더명·TAG·온라인 조회 결과의 앨범명 끝에 붙는 ` - Single`, ` - Album`, ` - EP`, ` - Digital Single`, ` - Mini Album`, ` - 4th Album`, `(Single)`, `[EP]`, ` - 싱글`, `(디지털 싱글)`, ` - 정규앨범` 등 발매 유형 표기를 자동 삭제합니다 (`The Album`, `도깨비 OST` 등 실제 앨범명은 안전하게 보존).
 - **`rsgain`** (EBU R128 / ReplayGain 2.0, `-18.0 LUFS`, True Peak, `-c p`) 기본 사용, 미설치 시 **`metaflac`** 자동 폴백. 멀티 디스크 포함 앨범 폴더 전체 단위로 Track/Album Gain 일관 계산.
 
 ### 5. 스텝별 실시간 진행률(%) & Step 2 세부 진행률 / 상세 로그 · JSON 리포트

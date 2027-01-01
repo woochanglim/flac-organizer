@@ -17,7 +17,13 @@ import urllib.parse
 import urllib.request
 
 from .config import LookupConfig
-from .tags import extract_first, is_garbled_text, parse_date, parse_index_and_total
+from .tags import (
+    extract_first,
+    is_garbled_text,
+    parse_date,
+    parse_index_and_total,
+    strip_album_release_type,
+)
 
 
 logger = logging.getLogger("flac_organizer.lookup")
@@ -684,6 +690,10 @@ def extract_hints_from_path(
             album_raw = _INLINE_DATE_BRACKET_RE.sub(_consume_folder_date, album_raw)
             album_raw = " ".join(album_raw.split()).strip(" -_")
 
+        # Strip trailing release-type labels (' - Single', ' - Album', ' - EP', '(Single)', ' - 싱글')
+        # BEFORE splitting 'Artist - Album' so 'Album - Single' is never mis-split as Artist='Album', Album='Single'.
+        album_raw = strip_album_release_type(album_raw)
+
         parent_artist_cand = _strip_noise(rel_parts[-2]) if len(rel_parts) >= 2 else None
         if _is_generic_folder_name(parent_artist_cand):
             parent_artist_cand = None
@@ -705,6 +715,8 @@ def extract_hints_from_path(
             folder_artist = parent_artist_cand
             folder_album = album_raw or None
 
+        if folder_album:
+            folder_album = strip_album_release_type(folder_album) or None
         if _is_generic_folder_name(folder_artist):
             folder_artist = None
         if _is_generic_folder_name(folder_album):
@@ -718,7 +730,8 @@ def extract_hints_from_path(
     # 3. Extract existing clean tags and combine with folder/filename hints
     tag_aa = _clean_tag_hint(upper, "ALBUMARTIST")
     tag_ar = _clean_tag_hint(upper, "ARTIST")
-    tag_album = _clean_tag_hint(upper, "ALBUM")
+    tag_album_raw = _clean_tag_hint(upper, "ALBUM")
+    tag_album = strip_album_release_type(tag_album_raw) if tag_album_raw else None
     tag_title = _clean_tag_hint(upper, "TITLE")
     tag_track, _ = parse_index_and_total(_clean_tag_hint(upper, "TRACKNUMBER"))
     tag_disc, _ = parse_index_and_total(_clean_tag_hint(upper, "DISCNUMBER"))
@@ -969,7 +982,6 @@ def _default_http_get_json(url: str, headers: dict[str, str], timeout: float) ->
         return json.loads(resp.read().decode("utf-8"))
 
 
-_ITUNES_SUFFIX_RE = re.compile(r"\s*-\s*(?:Single|EP)\s*$", re.IGNORECASE)
 _ITUNES_LANG_MAP = {
     "JP": "ja_jp",
     "KR": "ko_kr",
@@ -978,7 +990,7 @@ _ITUNES_LANG_MAP = {
 
 
 def _strip_itunes_suffix(name: str) -> str:
-    return _ITUNES_SUFFIX_RE.sub("", name).strip()
+    return strip_album_release_type(name)
 
 
 def _result_has_jp_original(res: TrackLookupResult) -> bool:
@@ -1844,7 +1856,7 @@ class MetadataLookupClient:
         if release is None:
             return None
         rel_id = str(release.get("id") or "")
-        rel_title = str(release.get("title") or "").strip()
+        rel_title = strip_album_release_type(str(release.get("title") or "").strip())
         rel_date = str(release.get("date") or "").strip()
         rel_ac = release.get("artist-credit") or []
         rel_aa, rel_ar_en, jp_st, jp_dt = self._format_mb_artist_credit(rel_ac)
@@ -1950,7 +1962,7 @@ class MetadataLookupClient:
         )
         if not detail:
             return None
-        rel_title = str(detail.get("title") or "").strip()
+        rel_title = strip_album_release_type(str(detail.get("title") or "").strip())
         rel_date = str(detail.get("released") or detail.get("year") or "").strip()
         artists_raw = detail.get("artists") or []
         raw_artist = ", ".join(
@@ -3043,7 +3055,7 @@ class MetadataLookupClient:
 
         prefer_korean = folder_script == "kr"
         disc_total = len(media_list)
-        release_title = str(release.get("title") or "").strip()
+        release_title = strip_album_release_type(str(release.get("title") or "").strip())
         release_date = str(release.get("date") or "").strip()
         release_id = str(release.get("id") or "")
         rel_ac = release.get("artist-credit") or []
@@ -3245,7 +3257,7 @@ class MetadataLookupClient:
         rel_tc = 0
         if chosen_rel:
             if chosen_rel.get("title"):
-                tags["ALBUM"] = [str(chosen_rel["title"]).strip()]
+                tags["ALBUM"] = [strip_album_release_type(str(chosen_rel["title"]).strip())]
             if chosen_rel.get("date"):
                 tags["DATE"] = [str(chosen_rel["date"]).strip()]
             if chosen_rel.get("id"):
@@ -3300,7 +3312,7 @@ class MetadataLookupClient:
         rel_id: str,
         detail: dict[str, Any],
     ) -> dict[Path, TrackLookupResult]:
-        rel_title = str(detail.get("title") or "").strip()
+        rel_title = strip_album_release_type(str(detail.get("title") or "").strip())
         rel_date = str(detail.get("released") or detail.get("year") or "").strip()
         artists_raw = detail.get("artists") or []
         raw_artist_name = ", ".join(

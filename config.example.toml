@@ -37,6 +37,8 @@ various_artists_name = "Various Artist"
 remove_empty_tags = true
 # 레거시 TOTALTRACKS/TOTALDISCS -> TRACKTOTAL/DISCTOTAL 통일
 migrate_legacy_totals = true
+# 앨범명 끝의 발매 유형 문구 자동 제거 (' - Single', ' - Album', ' - EP', '(Single)', ' - 싱글' 등)
+strip_album_release_type = true
 # true로 설정하면 allowed_tags 외의 비표준 태그를 제거합니다 (기본값 false: 비파괴)
 prune_unknown_tags = false
 
